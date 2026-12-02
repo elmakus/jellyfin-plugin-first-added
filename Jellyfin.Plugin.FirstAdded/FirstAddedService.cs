@@ -120,6 +120,7 @@ public sealed class FirstAddedService
             var action = conflict ? "Identity conflict" : item.IsLocked ? "Locked" : !ValidDate(Date(item)) ? "Invalid date"
                 : !initialized ? "Initialize first" : !_configuration().Enabled ? "Disabled"
                 : State.Writes.TryGetValue(Id(item), out var write) && write.PendingRollback ? "Rollback pending"
+                : write?.PendingWrite == true ? "Write pending"
                 : record is null ? "Record new title" : Date(item) == record.FirstAddedUtc ? "Keep" : "Restore";
             rows.Add(new(Id(item), item.Name, Date(item), record?.FirstAddedUtc, action));
         }

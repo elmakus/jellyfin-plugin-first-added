@@ -278,6 +278,20 @@ tests.Add(("Admin API and release DLL privacy", () =>
     return Task.CompletedTask;
 }
 ));
+tests.Add(("Preview identifies a pending repository write", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29004", old);
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; movie.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(movie));
+    var saves = f.Store.Saves;
+    Check((await f.Service.PreviewAsync(default)).Single().Action == "Write pending",
+        "A failed repository write must not appear as Keep");
+    Check(f.Store.Saves == saves && movie.Writes == 0, "Preview must remain read-only");
+    await f.Service.ReconcileAsync(default);
+    Check(movie.Writes == 1 && (await f.Service.PreviewAsync(default)).Single().Action == "Keep",
+        "Successful recovery must clear the pending action");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
