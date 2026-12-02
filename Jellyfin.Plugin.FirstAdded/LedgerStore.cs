@@ -20,7 +20,12 @@ public sealed class LedgerStore : ILedgerStore
     }
     public LedgerState Load()
     {
-        if (!File.Exists(_path)) return new();
+        if (!File.Exists(_path))
+        {
+            if (File.Exists(Path.Combine(_directory, "ledger.previous.json")))
+                throw new InvalidDataException("The First Added ledger is missing but a previous backup exists; restore a known-good ledger before continuing.");
+            return new();
+        }
         var state = JsonSerializer.Deserialize<LedgerState>(File.ReadAllBytes(_path))
             ?? throw new InvalidDataException("The First Added ledger is empty or invalid; restore a backup before continuing.");
         if (state.Version != 1) throw new InvalidDataException("Unsupported First Added ledger version.");

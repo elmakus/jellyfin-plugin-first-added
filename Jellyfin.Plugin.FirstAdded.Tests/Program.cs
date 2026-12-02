@@ -278,6 +278,21 @@ tests.Add(("Admin API and release DLL privacy", () =>
     return Task.CompletedTask;
 }
 ));
+tests.Add(("A missing primary ledger with a previous backup fails closed", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29003", old);
+    Check(f.Store.Load().Records.Count == 0, "A genuine first run starts empty");
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    var previous = Path.Combine(Path.GetDirectoryName(f.LedgerPath)!, "ledger.previous.json");
+    var bytes = File.ReadAllBytes(previous);
+    File.Move(f.LedgerPath, f.LedgerPath + ".audit-missing");
+    f.Restart();
+    await Throws<InvalidDataException>(() => f.Service.InitializeAsync(default));
+    Check(!File.Exists(f.LedgerPath) && File.ReadAllBytes(previous).SequenceEqual(bytes),
+        "Missing ledger must not create a new history or overwrite its backup");
+    Check(movie.Writes == 1 && movie.DateCreated == old, "Recovery error must not write metadata");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
