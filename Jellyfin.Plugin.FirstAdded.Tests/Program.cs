@@ -278,6 +278,226 @@ tests.Add(("Admin API and release DLL privacy", () =>
     return Task.CompletedTask;
 }
 ));
+tests.Add(("Shared episode IMDb IDs stay separate during initialization and rollback", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1201");
+    var first = f.Episode(series, 1, 1, old); first.SetProviderId(MetadataProvider.Imdb, "tt0012001");
+    var second = f.Episode(series, 1, 2, recent); second.SetProviderId(MetadataProvider.Imdb, "tt0012001");
+    await f.Service.InitializeAsync(default);
+    var state = f.Store.Load();
+    Check(state.Records.Count == 2, "Shared IMDb must not collapse different episode coordinates");
+    Check(state.Records.Values.Any(r => r.FirstAddedUtc == old) && state.Records.Values.Any(r => r.FirstAddedUtc == recent),
+        "Each episode must keep its own baseline");
+    Check(state.Records.Values.All(r => r.Keys.Contains("episode:imdb=tt0012001")), "The shared weak alias must be retained");
+    Check(first.Writes == 0 && second.Writes == 0, "Initialization must never write dates");
+    f.Restart(); first.DateCreated = recent; second.DateCreated = recent.AddDays(1);
+    await f.Service.ReconcileAsync(default);
+    Check(first.DateCreated == old && second.DateCreated == recent, "Replacements must keep their own dates after restart");
+    Check(first.Writes == 1 && second.Writes == 1, "Each episode must get its own journaled write");
+    await f.Service.RollbackAsync(default);
+    Check(first.DateCreated == recent && second.DateCreated == recent.AddDays(1), "Rollback must restore both original dates");
+    Check(f.Store.Load().Records.Count == 2 && f.Store.Load().InitializedScopes.Count == 0,
+        "Rollback must preserve records and revoke scopes");
+}
+));
+tests.Add(("Incremental shared IMDb events are order independent", async () =>
+{
+    foreach (var reverse in new[] { false, true })
+    {
+        using var f = new Fixture(); await f.Service.InitializeAsync(default);
+        var series = f.Series("1301");
+        var first = f.Episode(series, 1, 1, old); first.SetProviderId(MetadataProvider.Imdb, "tt0013001");
+        first.SetProviderId(MetadataProvider.Tmdb, "13001");
+        var second = f.Episode(series, 1, 2, recent); second.SetProviderId(MetadataProvider.Imdb, "tt0013001");
+        second.SetProviderId(MetadataProvider.Tmdb, "13002");
+        foreach (var episode in reverse ? new[] { second, first } : new[] { first, second })
+            Check(await f.Event(episode) == "Recorded", "Each distinct episode must be recorded");
+        Check(f.Store.Load().Records.Count == 2, "Incremental events must not merge shared IMDb episodes");
+        f.Items.Remove(first); f.Items.Remove(second);
+        var firstUpgrade = f.Episode(series, 1, 1, recent.AddDays(2));
+        firstUpgrade.SetProviderId(MetadataProvider.Imdb, "tt0013001"); firstUpgrade.SetProviderId(MetadataProvider.Tmdb, "13001");
+        var secondUpgrade = f.Episode(series, 1, 2, recent.AddDays(3));
+        secondUpgrade.SetProviderId(MetadataProvider.Imdb, "tt0013001"); secondUpgrade.SetProviderId(MetadataProvider.Tmdb, "13002");
+        await f.Service.ReconcileAsync(default);
+        Check(firstUpgrade.DateCreated == old && secondUpgrade.DateCreated == recent,
+            "Event order must not affect either replacement date");
+    }
+}
+));
+tests.Add(("Ambiguous shared episode IMDb alone fails closed", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1401"); series.ProviderIds.Clear();
+    var first = f.Episode(series, 1, 1, old); first.SetProviderId(MetadataProvider.Imdb, "tt0014001");
+    first.SetProviderId(MetadataProvider.Tmdb, "14001");
+    var second = f.Episode(series, 1, 2, recent); second.SetProviderId(MetadataProvider.Imdb, "tt0014001");
+    second.SetProviderId(MetadataProvider.Tmdb, "14002");
+    await f.Service.InitializeAsync(default);
+    Check(f.Store.Load().Records.Count == 2, "Strong IDs must keep shared IMDb episodes separate");
+    var onlyImdb = f.Episode(series, 1, 3, recent.AddDays(2)); onlyImdb.SetProviderId(MetadataProvider.Imdb, "tt0014001");
+    Check(await f.Event(onlyImdb) == "Identity conflict", "A shared IMDb alone must not choose either record");
+    Check(onlyImdb.DateCreated == recent.AddDays(2) && onlyImdb.Writes == 0, "Ambiguity must not rewrite the new episode");
+    Check(f.Store.Load().Records.Count == 2, "Ambiguity must not add a duplicate record");
+    var swept = f.Episode(series, 1, 4, recent.AddDays(3)); swept.SetProviderId(MetadataProvider.Imdb, "tt0014001");
+    await f.Service.ReconcileAsync(default);
+    Check(swept.DateCreated == recent.AddDays(3) && swept.Writes == 0, "Reconcile must fail closed the same way");
+}
+));
+tests.Add(("Legacy IMDb-only episode records survive restart without absorbing distinct episodes", async () =>
+{
+    using var f = new Fixture(); var state = new LedgerState();
+    var legacy = new AddedRecord { Keys = new() { "episode:imdb=tt0015001" }, FirstAddedUtc = old };
+    state.Records.Add(legacy.Id, legacy); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+    f.Store.Save(state); f.Restart();
+    var series = f.Series("1501"); series.ProviderIds.Clear();
+    var replacement = f.Episode(series, 1, 1, recent); replacement.SetProviderId(MetadataProvider.Imdb, "tt0015001");
+    await f.Service.ReconcileAsync(default);
+    Check(replacement.DateCreated == old && replacement.Writes == 1, "A legacy IMDb-only replacement must keep its recorded date");
+    var saved = f.Store.Load();
+    Check(saved.Records.ContainsKey(legacy.Id) && saved.Records[legacy.Id].FirstAddedUtc == old,
+        "Legacy record ID and date must survive");
+    Check(saved.Records[legacy.Id].Keys.Contains("episode:imdb=tt0015001"), "The legacy raw IMDb key must be retained");
+    replacement.DateCreated = recent.AddDays(1); replacement.SetProviderId(MetadataProvider.Tmdb, "15001");
+    Check(await f.Event(replacement) == "Restored", "Later strong alias enrichment must stay on the same record");
+    Check(f.Store.Load().Records[legacy.Id].Keys.Contains("episode:tmdb=15001"), "A later strong alias must be learned");
+    var distinct = f.Episode(f.Series("1502"), 1, 1, recent.AddDays(2));
+    distinct.SetProviderId(MetadataProvider.Imdb, "tt0015001"); distinct.SetProviderId(MetadataProvider.Tmdb, "15002");
+    await f.Service.ReconcileAsync(default);
+    Check(distinct.DateCreated == recent.AddDays(2) && distinct.Writes == 0, "A distinct episode sharing legacy IMDb must stay new");
+    Check(f.Store.Load().Records.Count == 2, "A distinct episode must get its own record");
+    Check(f.Store.Load().Records[legacy.Id].FirstAddedUtc == old, "Existing legacy history must not be reassigned");
+}
+));
+tests.Add(("Shared IMDb records keep manual dates and reject same-item reidentification", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1601");
+    var first = f.Episode(series, 1, 1, old); first.SetProviderId(MetadataProvider.Imdb, "tt0016001");
+    first.SetProviderId(MetadataProvider.Tmdb, "16001");
+    var second = f.Episode(series, 1, 2, recent); second.SetProviderId(MetadataProvider.Imdb, "tt0016001");
+    second.SetProviderId(MetadataProvider.Tmdb, "16002");
+    await f.Service.InitializeAsync(default);
+    Check(f.Store.Load().Records.Count == 2, "Shared IMDb episodes must remain separate");
+    var manual = old.AddDays(6); first.DateCreated = manual;
+    Check(await f.Event(first, ItemUpdateType.MetadataEdit) == "Manual date retained", "A manual date must stay local to its record");
+    var saved = f.Store.Load();
+    Check(saved.Records.Values.Any(r => r.FirstAddedUtc == manual) && saved.Records.Values.Any(r => r.FirstAddedUtc == recent),
+        "A manual date must not change the other episode");
+    first.DateCreated = recent.AddDays(4); first.SetProviderId(MetadataProvider.Tmdb, "16999"); first.IndexNumber = 9;
+    Check(await f.Event(first) == "Identity conflict", "Same-item reidentification must fail closed even with shared IMDb");
+    Check(first.Writes == 0 && f.Store.Load().Records.Count == 2, "Reidentification must not add or reassign records");
+    saved = f.Store.Load();
+    Check(saved.Records.Values.Any(r => r.FirstAddedUtc == manual) && saved.Records.Values.Any(r => r.FirstAddedUtc == recent),
+        "Manual and second baselines must survive reidentification");
+    var colliding = f.Episode(series, 1, 8, recent.AddDays(6));
+    colliding.SetProviderId(MetadataProvider.Imdb, "tt0016001"); colliding.SetProviderId(MetadataProvider.Tmdb, "16001");
+    Check(await f.Event(colliding) == "Identity conflict" && f.Store.Load().Records.Count == 2,
+        "Disagreeing strong keys must fail closed without a new record");
+    second.DateCreated = recent.AddDays(5); await f.Service.ReconcileAsync(default);
+    Check(second.DateCreated == recent && second.Writes == 1, "The unrelated shared-IMDb episode must still restore");
+}
+));
+tests.Add(("Disjoint strong episode IDs sharing only IMDb stay separate", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1701"); series.ProviderIds.Clear();
+    var original = f.Episode(series, 1, 1, old);
+    original.SetProviderId(MetadataProvider.Imdb, "tt0017001");
+    original.SetProviderId(MetadataProvider.Tmdb, "17001");
+    await f.Service.InitializeAsync(default);
+    Check(f.Store.Load().Records.Count == 1, "The original episode must be recorded once");
+    var other = f.Episode(series, 1, 2, recent);
+    other.SetProviderId(MetadataProvider.Imdb, "tt0017001");
+    other.SetProviderId(MetadataProvider.Tvdb, "17002");
+    await f.Service.ReconcileAsync(default);
+    Check(other.DateCreated == recent && other.Writes == 0,
+        "A disjoint strong namespace alone must not inherit the original date");
+    var saved = f.Store.Load();
+    Check(saved.Records.Count == 2, "A different strong namespace must create a separate record");
+    Check(saved.Records.Values.Any(r => r.FirstAddedUtc == old) && saved.Records.Values.Any(r => r.FirstAddedUtc == recent),
+        "Both baselines must be preserved");
+    Check(saved.Records.Values.All(r => r.Keys.Contains("episode:imdb=tt0017001")),
+        "The shared weak alias may be retained on both records");
+}
+));
+tests.Add(("A raw IMDb-only legacy record is not enriched by a different episode", async () =>
+{
+    using var f = new Fixture(); var state = new LedgerState();
+    var legacy = new AddedRecord { Keys = new() { "episode:imdb=tt0017101" }, FirstAddedUtc = old };
+    state.Records.Add(legacy.Id, legacy); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+    f.Store.Save(state); f.Restart();
+    var series = f.Series("1711"); series.ProviderIds.Clear();
+    var distinct = f.Episode(series, 1, 2, recent);
+    distinct.SetProviderId(MetadataProvider.Imdb, "tt0017101");
+    distinct.SetProviderId(MetadataProvider.Tmdb, "17102");
+    await f.Service.ReconcileAsync(default);
+    Check(distinct.DateCreated == recent && distinct.Writes == 0,
+        "A different item must not restore the legacy date");
+    var saved = f.Store.Load();
+    Check(saved.Records.Count == 2 && saved.Records[legacy.Id].FirstAddedUtc == old,
+        "The legacy record must keep its history");
+    Check(saved.Records[legacy.Id].Keys.SequenceEqual(new[] { "episode:imdb=tt0017101" }),
+        "The legacy record must not learn strong keys from a different item");
+}
+));
+tests.Add(("A same-ID item cannot switch records through a shared weak alias", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1721"); series.ProviderIds.Clear();
+    var first = f.Episode(series, 1, 1, old);
+    first.SetProviderId(MetadataProvider.Imdb, "tt0017201"); first.SetProviderId(MetadataProvider.Tmdb, "17201");
+    var second = f.Episode(series, 1, 2, recent);
+    second.SetProviderId(MetadataProvider.Imdb, "tt0017201"); second.SetProviderId(MetadataProvider.Tmdb, "17202");
+    await f.Service.InitializeAsync(default);
+    Check(f.Store.Load().Records.Count == 2, "Different strong IDs must stay separate");
+    first.DateCreated = recent.AddDays(2); first.SetProviderId(MetadataProvider.Tmdb, "17202");
+    Check(await f.Event(first) == "Identity conflict", "Reidentification must not move the item to another record");
+    Check(first.Writes == 0 && f.Store.Load().Records.Count == 2, "Conflict must not write or add records");
+    var saved = f.Store.Load();
+    Check(saved.Records.Values.Any(r => r.FirstAddedUtc == old) && saved.Records.Values.Any(r => r.FirstAddedUtc == recent),
+        "Both stored baselines must survive");
+}
+));
+tests.Add(("A same-ID item cannot replace its strong namespace through a shared weak alias", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1741"); series.ProviderIds.Clear();
+    var item = f.Episode(series, 1, 1, old);
+    item.SetProviderId(MetadataProvider.Imdb, "tt0017401");
+    item.SetProviderId(MetadataProvider.Tmdb, "17401");
+    await f.Service.InitializeAsync(default);
+    item.DateCreated = recent; item.ProviderIds.Clear();
+    item.SetProviderId(MetadataProvider.Imdb, "tt0017401");
+    item.SetProviderId(MetadataProvider.Tvdb, "17402");
+    Check(await f.Event(item) == "Identity conflict",
+        "Replacing a record's strong namespace must fail closed even for a known item");
+    var saved = f.Store.Load();
+    Check(item.Writes == 0 && saved.Records.Count == 1 && saved.Records.Values.Single().FirstAddedUtc == old,
+        "Reidentification must not rewrite the date or split the record");
+}
+));
+tests.Add(("A known item resolves an ambiguous weak alias by its observation", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1751"); series.ProviderIds.Clear();
+    var first = f.Episode(series, 1, 1, old);
+    first.SetProviderId(MetadataProvider.Imdb, "tt0017501"); first.SetProviderId(MetadataProvider.Tmdb, "17501");
+    var second = f.Episode(series, 1, 2, recent);
+    second.SetProviderId(MetadataProvider.Imdb, "tt0017501"); second.SetProviderId(MetadataProvider.Tmdb, "17502");
+    await f.Service.InitializeAsync(default);
+    Check(f.Store.Load().Records.Count == 2, "Different strong IDs must stay separate");
+    first.ProviderIds.Clear(); first.SetProviderId(MetadataProvider.Imdb, "tt0017501");
+    first.DateCreated = recent.AddDays(2);
+    Check(await f.Event(first) == "Restored", "The observed item must keep its own record");
+    Check(first.DateCreated == old && first.Writes == 1, "The observed item must restore its own date");
+    Check(f.Store.Load().Records.Count == 2, "Observation disambiguation must not add a record");
+}
+));
+tests.Add(("Ledger accepts shared weak aliases but rejects duplicate strong keys", async () =>
+{
+    using var f = new Fixture(); var state = new LedgerState();
+    var a = new AddedRecord { Keys = new() { "episode:imdb=tt0017301", "episode:tmdb=17301" }, FirstAddedUtc = old };
+    var b = new AddedRecord { Keys = new() { "episode:imdb=tt0017301", "episode:tvdb=17302" }, FirstAddedUtc = recent };
+    state.Records.Add(a.Id, a); state.Records.Add(b.Id, b); f.Store.Save(state); f.Restart();
+    Check(f.Store.Load().Records.Count == 2, "Shared weak aliases must be readable");
+    b.Keys.Add("episode:tmdb=17301"); f.Store.Save(state);
+    await Throws<InvalidDataException>(() => { _ = f.Store.Load(); return Task.CompletedTask; });
+}
+));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 

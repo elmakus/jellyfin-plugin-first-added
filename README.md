@@ -24,7 +24,7 @@ Library events handle subsequent imports and updates. An hourly scheduled task c
 
 ## Matching and dates
 
-Movies use TMDb, TVDb or IMDb IDs. Episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined multi-episode files are skipped conservatively.
+Movies use TMDb, TVDb or IMDb IDs. Episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Episode IMDb IDs can be shared by different segments, so they are weak aliases: stronger episode or numbering keys decide, and an IMDb-only match is used only when unambiguous. A shared IMDb alias never links a different item to a strong-keyed record; only a same observed raw IMDb-only legacy record can learn new strong aliases. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined multi-episode files are skipped conservatively.
 
 The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring the same title still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
 
@@ -41,6 +41,8 @@ The private `first-added` folder under Jellyfin's data directory contains `ledge
 Each metadata change is journaled and flushed to disk before writing to Jellyfin. Failed writes remain retryable after restart. Invalid state fails closed; inspect the server log, stop Jellyfin and restore a known-good ledger backup before restarting. The previous-state file is a convenience, not a substitute for independent backups.
 
 Rollback revokes **all** initialized scopes before restoring dates still owned by the plugin. It skips locks, changed identities and later manual edits, and retains incomplete journal entries for retry. It only restores items still present under their recorded Jellyfin IDs. Preservation stays inactive until you explicitly initialize scopes again, even if Enable preservation remains checked. Reinitializing retains stored baselines; it is not a history reset. Stop Jellyfin and back up the ledger before manually removing the plugin's state to start over.
+
+Downgrading to a build that predates shared episode IMDb aliases is not supported in place: the older ledger validator requires every identity key to be unique, so it rejects a ledger where two records share an `episode:imdb=` alias and fails closed without writing dates. Run Rollback first to restore dates and revoke scopes, then restore a ledger backup taken before the upgrade. Rollback preserves records and aliases, so it cannot make that ledger readable by an older build by itself.
 
 All plugin HTTP endpoints require an elevated Jellyfin administrator. No direct database edits, NFO writes or remote lookups are used.
 

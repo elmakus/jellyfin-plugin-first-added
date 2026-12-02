@@ -48,11 +48,15 @@ public static class IdentityBuilder
         if (imdb is { Length: > 2 } && imdb.StartsWith("tt", StringComparison.Ordinal) && imdb[2..].All(char.IsAsciiDigit))
             keys.Add(kind + ":imdb=" + imdb);
     }
+    // Different short segments can share an episode IMDb ID; only that raw key is weak.
+    public static bool IsWeakKey(string key) => key.StartsWith("episode:imdb=", StringComparison.Ordinal);
     public static bool Compatible(IEnumerable<string> existing, IEnumerable<string> incoming)
     {
-        var byNamespace = existing.GroupBy(k => k[..k.LastIndexOf('=')], StringComparer.Ordinal)
+        var byNamespace = existing.Where(k => !IsWeakKey(k))
+            .GroupBy(k => k[..k.LastIndexOf('=')], StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
-        return incoming.All(k => !byNamespace.TryGetValue(k[..k.LastIndexOf('=')], out var known) || known.Contains(k));
+        return incoming.Where(k => !IsWeakKey(k))
+            .All(k => !byNamespace.TryGetValue(k[..k.LastIndexOf('=')], out var known) || known.Contains(k));
     }
     public static DateTime Utc(DateTime date) => date.Kind == DateTimeKind.Local ? date.ToUniversalTime()
         : DateTime.SpecifyKind(date, DateTimeKind.Utc);
