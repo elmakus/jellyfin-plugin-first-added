@@ -18,10 +18,11 @@ public sealed class FirstAddedService
     private readonly ILedgerStore _store;
     private readonly Func<PluginConfiguration> _configuration;
     private LedgerState? _state;
-    private readonly ConcurrentDictionary<Guid, DateTime> _edits = new();
+    private sealed class CapturedEdit(DateTime date) { public DateTime Date { get; } = date; }
+    private readonly ConcurrentDictionary<Guid, CapturedEdit> _edits = new();
     public void CaptureEdit(Guid id, DateTime date, ItemUpdateType reason)
     {
-        if (reason.HasFlag(ItemUpdateType.MetadataEdit)) _edits[id] = date;
+        if (reason.HasFlag(ItemUpdateType.MetadataEdit)) _edits[id] = new(date);
     }
     private Dictionary<string, AddedRecord> _index = new(StringComparer.Ordinal);
 
@@ -176,7 +177,13 @@ public sealed class FirstAddedService
     {
         if (!_configuration().Enabled || item.IsLocked) return "Disabled or locked";
         var date = Date(item);
-        if (_edits.TryGetValue(item.Id, out var edited) && edited == date) reason |= ItemUpdateType.MetadataEdit;
+        if (_edits.TryGetValue(item.Id, out var edited) && edited.Date == date) reason |= ItemUpdateType.MetadataEdit;
+        string Complete(string result)
+        {
+            // Consume only the capture we examined, after successful processing.
+            if (edited is not null) _edits.TryRemove(new KeyValuePair<Guid, CapturedEdit>(item.Id, edited));
+            return result;
+        }
         if (capturedDate.HasValue && date != capturedDate.Value) return "Stale event";
         var identity = IdentityBuilder.Build(item, _library);
         if (identity is null || !Scopes(item, identity).Any(State.InitializedScopes.Contains) || !ValidDate(date)) return "Out of scope";
@@ -188,7 +195,7 @@ public sealed class FirstAddedService
             record = Add(identity, date);
             State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
             _store.Save(State);
-            return "Recorded";
+            return Complete("Recorded");
         }
         State.Writes.TryGetValue(id, out var backup);
         if (backup?.PendingRollback == true) return "Rollback pending";
@@ -205,7 +212,7 @@ public sealed class FirstAddedService
             State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
             AddKeys(record, identity);
             _store.Save(State);
-            return "Manual date retained";
+            return Complete("Manual date retained");
         }
         var learnedKeys = identity.Keys.Any(k => !record.Keys.Contains(k, StringComparer.Ordinal));
         AddKeys(record, identity);
@@ -218,7 +225,7 @@ public sealed class FirstAddedService
                 State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
                 _store.Save(State);
             }
-            return "Keep";
+            return Complete("Keep");
         }
         if (backup is null || backup.ManualOverride)
             backup = new() { ItemId = id, RecordId = record.Id, OriginalDateUtc = date };
@@ -234,7 +241,7 @@ public sealed class FirstAddedService
         backup.PendingWrite = false;
         State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = backup.AppliedDateUtc };
         _store.Save(State);
-        return "Restored";
+        return Complete("Restored");
     }
 
     /// <summary>Revokes all scopes before restoring dates. Failed or locked entries remain retryable.</summary>
