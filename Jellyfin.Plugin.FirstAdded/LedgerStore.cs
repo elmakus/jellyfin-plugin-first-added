@@ -31,14 +31,10 @@ public sealed class LedgerStore : ILedgerStore
                 throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
             var recordKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var key in record.Keys)
-            {
-                if (string.IsNullOrWhiteSpace(key) || key.IndexOf('=') <= 0
-                    || key.IndexOf('=') != key.LastIndexOf('=') || key.EndsWith('=') || !recordKeys.Add(key))
-                    throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
-            }
-            foreach (var key in record.Keys)
                 // Shared episode IMDb aliases are intentional; every other key must be globally unique.
-                if (!keys.Add(key) && !IdentityBuilder.IsWeakKey(key))
+                if (string.IsNullOrWhiteSpace(key) || key.IndexOf('=') <= 0
+                    || key.IndexOf('=') != key.LastIndexOf('=') || key.EndsWith('=') || !recordKeys.Add(key)
+                    || (!keys.Add(key) && !IdentityBuilder.IsWeakKey(key)))
                     throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
         }
         if (state.Observations.Any(o => !Guid.TryParseExact(o.Key, "N", out _) || !state.Records.ContainsKey(o.Value.RecordId)

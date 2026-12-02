@@ -76,28 +76,25 @@ public sealed class FirstAddedService
         var matches = strong.SelectMany(Lookup).DistinctBy(r => r.Id).ToList();
         if (matches.Count > 1) return (null, true);
         var record = matches.SingleOrDefault();
+        State.Observations.TryGetValue(Id(item), out var prior);
         if (record is not null)
         {
             if (!IdentityBuilder.Compatible(record.Keys, strong)) return (null, true);
         }
         else if (weak.Count > 0)
         {
-            // A weak alias is shared by different segments, so a different item needs a shared
-            // strong key (matched above). A known item may keep its record; only a raw legacy
-            // record may learn new strong namespaces, because replacing one is reidentification.
-            var observed = State.Observations.TryGetValue(Id(item), out var known);
-            var compatible = weak.SelectMany(Lookup).DistinctBy(r => r.Id)
-                .Where(r => IdentityBuilder.Compatible(r.Keys, strong))
-                .Where(r => observed
-                    ? r.Id == known!.RecordId && (strong.Count == 0 || !r.Keys.Any(k => !IdentityBuilder.IsWeakKey(k)))
-                    : strong.Count == 0)
-                .ToList();
-            if (compatible.Count > 1) return (null, true);
-            record = compatible.SingleOrDefault();
-            // No compatible owner: record it as a distinct item rather than restoring an unrelated date.
+            var owners = weak.SelectMany(Lookup).DistinctBy(r => r.Id).ToList();
+            if (prior is not null)
+                record = owners.SingleOrDefault(r => r.Id == prior.RecordId
+                    && (strong.Count == 0 || r.Keys.All(IdentityBuilder.IsWeakKey)));
+            else if (strong.Count == 0 && owners.Any(r => r.Keys.All(IdentityBuilder.IsWeakKey)))
+            {
+                // A known shared alias cannot identify an unobserved replacement on its own.
+                if (owners.Count != 1) return (null, true);
+                record = owners[0];
+            }
         }
-        if (State.Observations.TryGetValue(Id(item), out var prior)
-            && (record is null || prior.RecordId != record.Id)) return (null, true);
+        if (prior is not null && (record is null || prior.RecordId != record.Id)) return (null, true);
         return (record, false);
     }
     private void AddKeys(AddedRecord record, ItemIdentity identity)
