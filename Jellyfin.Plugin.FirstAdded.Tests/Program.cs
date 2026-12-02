@@ -686,7 +686,7 @@ tests.Add(("Pending writes without observations remain recoverable", async () =>
         f.Store.Save(state); f.Restart();
         var saves = f.Store.Saves;
         var preview = await f.Service.PreviewAsync(default);
-        Check(preview.Single().Action == "Restore" && f.Store.Saves == saves && item.Writes == 0,
+        Check(preview.Single().Action == "Write pending" && f.Store.Saves == saves && item.Writes == 0,
             "Preview must agree with pending recovery without writing");
         var result = await f.Service.ReconcileAsync(default);
         Check(result.Restored == 1 && item.DateCreated == old && item.Writes == 1,
@@ -846,6 +846,71 @@ tests.Add(("Ledger accepts shared weak aliases but rejects duplicate strong keys
     await Throws<InvalidDataException>(() => { _ = f.Store.Load(); return Task.CompletedTask; });
 }
 ));
+
+tests.Add(("Consumed manual edits do not override later automatic imports", async () =>
+{
+    using var f = new Fixture();
+    var a = f.Movie("29001", old); var b = f.Movie("29001", old);
+    await f.Service.InitializeAsync(default);
+    var manualA = old.AddDays(1); var manualB = old.AddDays(2);
+    a.DateCreated = manualA; f.Service.CaptureEdit(a.Id, manualA, ItemUpdateType.MetadataEdit);
+    await f.Event(a, ItemUpdateType.MetadataEdit);
+    b.DateCreated = manualB; f.Service.CaptureEdit(b.Id, manualB, ItemUpdateType.MetadataEdit);
+    await f.Event(b, ItemUpdateType.MetadataEdit);
+    await f.Service.ReconcileAsync(default);
+    Check(a.DateCreated == manualB && b.DateCreated == manualB, "Latest deliberate date must apply to both copies");
+    a.DateCreated = manualA;
+    Check(await f.Event(a, ItemUpdateType.MetadataImport) == "Restored", "A consumed edit must not turn an import into a manual edit");
+    Check(a.DateCreated == manualB && f.Store.Load().Records.Single().Value.FirstAddedUtc == manualB,
+        "Automatic import must retain the latest baseline");
+}));
+tests.Add(("Manual capture survives failed saves and newer captures", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29002", old);
+    await f.Service.InitializeAsync(default);
+    var first = old.AddDays(1); var second = old.AddDays(2);
+    movie.DateCreated = first; f.Service.CaptureEdit(movie.Id, first, ItemUpdateType.MetadataEdit);
+    f.Store.FailNextSave = true;
+    await Throws<IOException>(() => f.Service.ReconcileAsync(default));
+    f.Store.AfterSave = () =>
+    {
+        f.Store.AfterSave = null;
+        movie.DateCreated = second; f.Service.CaptureEdit(movie.Id, second, ItemUpdateType.MetadataEdit);
+    };
+    await f.Service.ReconcileAsync(default);
+    await f.Service.ReconcileAsync(default);
+    Check(movie.DateCreated == second && f.Store.Load().Records.Single().Value.FirstAddedUtc == second,
+        "Failed save and concurrent new capture must not lose the manual baseline");
+}));
+tests.Add(("A missing primary ledger with a previous backup fails closed", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29003", old);
+    Check(f.Store.Load().Records.Count == 0, "A genuine first run starts empty");
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    var previous = Path.Combine(Path.GetDirectoryName(f.LedgerPath)!, "ledger.previous.json");
+    var bytes = File.ReadAllBytes(previous);
+    File.Move(f.LedgerPath, f.LedgerPath + ".audit-missing");
+    f.Restart();
+    await Throws<InvalidDataException>(() => f.Service.InitializeAsync(default));
+    Check(!File.Exists(f.LedgerPath) && File.ReadAllBytes(previous).SequenceEqual(bytes),
+        "Missing ledger must not create a new history or overwrite its backup");
+    Check(movie.Writes == 1 && movie.DateCreated == old, "Recovery error must not write metadata");
+}));
+tests.Add(("Preview identifies a pending repository write", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29004", old);
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; movie.FailNextWrite = true;
+    await Throws<IOException>(() => f.Event(movie));
+    var saves = f.Store.Saves;
+    Check((await f.Service.PreviewAsync(default)).Single().Action == "Write pending",
+        "A failed repository write must not appear as Keep");
+    Check(f.Store.Saves == saves && movie.Writes == 0, "Preview must remain read-only");
+    await f.Service.ReconcileAsync(default);
+    Check(movie.Writes == 1 && (await f.Service.PreviewAsync(default)).Single().Action == "Keep",
+        "Successful recovery must clear the pending action");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
