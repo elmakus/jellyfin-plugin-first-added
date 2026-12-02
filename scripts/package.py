@@ -45,7 +45,7 @@ metadata = {
     "owner": repository.split("/")[0],
     "targetAbi": "12.0.0.0",
     "version": version,
-    "changelog": "Preserve exact combined episode ranges, disambiguate shared episode IMDb IDs, and explain skipped items and conflicts in Preview.",
+    "changelog": "Consume completed manual edit captures, fail closed when the primary ledger is missing, and show pending writes in Preview.",
     "timestamp": "2026-12-02T00:00:00Z",
 }
 (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")

@@ -911,6 +911,17 @@ tests.Add(("Preview identifies a pending repository write", async () =>
     Check(movie.Writes == 1 && (await f.Service.PreviewAsync(default)).Single().Action == "Keep",
         "Successful recovery must clear the pending action");
 }));
+tests.Add(("Rollback restores the first pre-preservation date across repeated writes", async () =>
+{
+    using var f = new Fixture(); var movie = f.Movie("29005", old);
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    movie.DateCreated = recent.AddDays(2); await f.Event(movie);
+    Check(movie.DateCreated == old && movie.Writes == 2, "Both writes must preserve the baseline");
+    var result = await f.Service.RollbackAsync(default);
+    Check(result.Restored == 1 && movie.DateCreated == recent && f.Store.Load().Writes.Count == 0,
+        "Global rollback restores the first pre-preservation date, not the last intermediate date");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1.2 (fork)
+
+- Consume completed manual edit captures without losing concurrent edits or failed-save retries.
+- Reject a missing primary ledger when a previous-state backup exists.
+- Show pending repository writes in Preview.
+- Clarify global rollback behavior for repeated writes.
+
 ## 0.1.1.1 (fork)
 
 - Preserve exact combined episode ranges without inheriting dates across split or merged identities.
