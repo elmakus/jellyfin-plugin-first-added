@@ -278,6 +278,27 @@ tests.Add(("Admin API and release DLL privacy", () =>
     return Task.CompletedTask;
 }
 ));
+tests.Add(("A sweep records the earliest eligible copy of a new identity", async () =>
+{
+    foreach (var reverse in new[] { false, true })
+    {
+        using var f = new Fixture();
+        await f.Service.InitializeAsync(default);
+        var series = f.Series("29101");
+        var first = f.Episode(series, 7, 8, reverse ? old : recent);
+        var second = f.Episode(series, 7, 8, reverse ? recent : old);
+        var locked = f.Episode(series, 7, 8, old.AddDays(-2)); locked.IsLocked = true;
+        var result = await f.Service.ReconcileAsync(default);
+        Check(result.Recorded == 1 && result.Restored == 1, "Only eligible copies must establish one baseline");
+        Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old, "Sweep must record earliest eligible date, regardless of item order");
+        Check(first.DateCreated == old && second.DateCreated == old, "Both copies must retain the earliest date");
+        Check(locked.Writes == 0, "Locked copies must remain untouched");
+        var older = f.Episode(series, 7, 8, old.AddDays(-1));
+        await f.Service.ReconcileAsync(default);
+        Check(older.DateCreated == old && f.Store.Load().Records.Single().Value.FirstAddedUtc == old,
+            "A later older copy must not revise an existing baseline");
+    }
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 

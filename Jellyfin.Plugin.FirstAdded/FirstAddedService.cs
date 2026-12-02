@@ -159,7 +159,8 @@ public sealed class FirstAddedService
     {
         var recorded = 0; var restored = 0; var skipped = 0;
         if (!_configuration().Enabled) return new RunResult(0, 0, 0);
-        foreach (var item in Items())
+        // Seed new identities from their oldest eligible copy in this sweep.
+        foreach (var item in Items().OrderBy(Date))
         {
             ct.ThrowIfCancellationRequested();
             var result = await Process(item, ItemUpdateType.None, null, ct).ConfigureAwait(false);
