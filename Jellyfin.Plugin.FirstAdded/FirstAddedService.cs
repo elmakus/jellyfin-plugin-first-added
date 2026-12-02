@@ -76,25 +76,27 @@ public sealed class FirstAddedService
         var matches = strong.SelectMany(Lookup).DistinctBy(r => r.Id).ToList();
         if (matches.Count > 1) return (null, true);
         var record = matches.SingleOrDefault();
-        State.Observations.TryGetValue(Id(item), out var prior);
+        var id = Id(item);
+        State.Observations.TryGetValue(id, out var prior);
+        var priorId = prior?.RecordId;
+        // Recover a pending journal if the write was interrupted before its observation was saved.
+        if (priorId is null && weak.Count > 0 && State.Writes.TryGetValue(id, out var write)
+            && !write.ManualOverride && (write.PendingWrite || write.PendingRollback))
+            priorId = write.RecordId;
         if (record is not null)
         {
             if (!IdentityBuilder.Compatible(record.Keys, strong)) return (null, true);
         }
         else if (weak.Count > 0)
         {
-            var owners = weak.SelectMany(Lookup).DistinctBy(r => r.Id).ToList();
-            if (prior is not null)
-                record = owners.SingleOrDefault(r => r.Id == prior.RecordId
+            if (priorId is not null)
+                record = weak.SelectMany(Lookup).FirstOrDefault(r => r.Id == priorId
                     && (strong.Count == 0 || r.Keys.All(IdentityBuilder.IsWeakKey)));
-            else if (strong.Count == 0 && owners.Any(r => r.Keys.All(IdentityBuilder.IsWeakKey)))
-            {
-                // A known shared alias cannot identify an unobserved replacement on its own.
-                if (owners.Count != 1) return (null, true);
-                record = owners[0];
-            }
+            else if (strong.Count == 0)
+                // A raw IMDb alias cannot identify an unobserved item, even when a record owns it.
+                return (null, true);
         }
-        if (prior is not null && (record is null || prior.RecordId != record.Id)) return (null, true);
+        if (priorId is not null && record?.Id != priorId) return (null, true);
         return (record, false);
     }
     private void AddKeys(AddedRecord record, ItemIdentity identity)

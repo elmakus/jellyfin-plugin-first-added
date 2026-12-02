@@ -324,7 +324,7 @@ tests.Add(("Incremental shared IMDb events are order independent", async () =>
     }
 }
 ));
-tests.Add(("Mixed weak-only and strong-keyed episodes are order independent", async () =>
+tests.Add(("Unobserved mixed weak-only and strong-keyed episodes are order independent", async () =>
 {
     foreach (var (strongFirst, incremental) in new[] { (true, false), (false, false), (true, true), (false, true) })
     {
@@ -337,15 +337,15 @@ tests.Add(("Mixed weak-only and strong-keyed episodes are order independent", as
         weak.SetProviderId(MetadataProvider.Imdb, "tt0018001");
         if (incremental)
             foreach (var item in strongFirst ? new[] { strong, weak } : new[] { weak, strong })
-                Check(await f.Event(item) == "Recorded", "Each mixed episode must be recorded");
+                Check(await f.Event(item) == (item == strong ? "Recorded" : "Identity conflict"),
+                    "Only the strong-keyed mixed episode may be recorded");
         else await f.Service.InitializeAsync(default);
         var state = f.Store.Load();
-        Check(state.Records.Count == 2, "Weak-only and strong-keyed items must not merge");
-        Check(state.Records.Values.Count(r => r.Keys.SequenceEqual(new[] { "episode:imdb=tt0018001" })) == 1,
-            "The weak-only item must keep its own raw record");
-        Check(state.Records.Values.Any(r => r.FirstAddedUtc == old) && state.Records.Values.Any(r => r.FirstAddedUtc == recent),
-            "Each mixed episode must keep its own baseline");
+        Check(state.Records.Count == 1, "Only the strong-keyed item may create a record");
+        Check(state.Records.Values.Single().Keys.Contains("episode:tmdb=18001"), "The strong record must keep its strong key");
+        Check(state.Records.Values.Single().FirstAddedUtc == old, "The strong record must keep its baseline");
         Check(strong.Writes == 0 && weak.Writes == 0, "Initialization and first events must not write dates");
+        Check(!state.Observations.ContainsKey(weak.Id.ToString("N")), "The weak-only item must stay unobserved");
         f.Restart(); f.Items.Remove(strong); f.Items.Remove(weak);
         var strongUpgrade = f.Episode(series, 1, 1, recent.AddDays(2));
         strongUpgrade.SetProviderId(MetadataProvider.Imdb, "tt0018001"); strongUpgrade.SetProviderId(MetadataProvider.Tmdb, "18001");
@@ -354,17 +354,18 @@ tests.Add(("Mixed weak-only and strong-keyed episodes are order independent", as
         await f.Service.ReconcileAsync(default);
         Check(strongUpgrade.DateCreated == old, "The strong-keyed episode must restore its own date");
         Check(weakUpgrade.DateCreated == recent.AddDays(3) && weakUpgrade.Writes == 0,
-            "A replacement with only a known shared alias must not inherit either baseline");
+            "An unobserved weak-only replacement must not inherit either baseline");
         Check(strongUpgrade.Writes == 1, "Only the unambiguously identified replacement should get a write");
         var lostStrongId = f.Episode(series, 1, 1, recent.AddDays(4));
         lostStrongId.SetProviderId(MetadataProvider.Imdb, "tt0018001");
         Check(await f.Event(lostStrongId) == "Identity conflict" && lostStrongId.Writes == 0
             && lostStrongId.DateCreated == recent.AddDays(4), "Losing a strong ID must not inherit the raw baseline");
-        Check(f.Store.Load().Records.Count == 2, "Restart and reconcile must not merge the records");
+        Check(f.Store.Load().Records.Count == 1, "Skipped raw items must not split the strong record");
+        Check(!f.Store.Load().Observations.ContainsKey(lostStrongId.Id.ToString("N")), "Skipped raw items must not be pinned");
     }
 }
 ));
-tests.Add(("A shared episode IMDb alone gets a separate raw baseline", async () =>
+tests.Add(("An unobserved shared episode IMDb alone is skipped", async () =>
 {
     using var f = new Fixture(); var series = f.Series("1401"); series.ProviderIds.Clear();
     var first = f.Episode(series, 1, 1, old); first.SetProviderId(MetadataProvider.Imdb, "tt0014001");
@@ -374,42 +375,162 @@ tests.Add(("A shared episode IMDb alone gets a separate raw baseline", async () 
     await f.Service.InitializeAsync(default);
     Check(f.Store.Load().Records.Count == 2, "Strong IDs must keep shared IMDb episodes separate");
     var onlyImdb = f.Episode(series, 1, 3, recent.AddDays(2)); onlyImdb.SetProviderId(MetadataProvider.Imdb, "tt0014001");
-    Check(await f.Event(onlyImdb) == "Recorded", "A shared IMDb alone must not choose either strong record");
-    Check(onlyImdb.DateCreated == recent.AddDays(2) && onlyImdb.Writes == 0, "A new raw episode must keep its own date");
-    Check(f.Store.Load().Records.Count == 3, "The shared IMDb must create a separate raw record");
+    Check(await f.Event(onlyImdb) == "Identity conflict", "A shared IMDb alone must not choose either strong record");
+    Check(onlyImdb.DateCreated == recent.AddDays(2) && onlyImdb.Writes == 0, "A skipped shared IMDb item must keep its own date");
+    var state = f.Store.Load();
+    Check(state.Records.Count == 2, "The shared IMDb must not create a raw record");
+    Check(!state.Observations.ContainsKey(onlyImdb.Id.ToString("N")), "The shared IMDb must not pin a record");
     var swept = f.Episode(series, 1, 4, recent.AddDays(3)); swept.SetProviderId(MetadataProvider.Imdb, "tt0014001");
     await f.Service.ReconcileAsync(default);
     Check(swept.DateCreated == recent.AddDays(3) && swept.Writes == 0,
-        "An unobserved item with a known shared alias must not inherit the raw baseline");
-    onlyImdb.DateCreated = recent.AddDays(4);
-    Check(await f.Event(onlyImdb) == "Restored" && onlyImdb.DateCreated == recent.AddDays(2),
-        "The observed raw item can still restore its own baseline");
-    Check(f.Store.Load().Records.Count == 3, "The raw baseline must not absorb a strong record");
+        "An unobserved item with a known shared alias must not inherit any baseline");
+    Check(f.Store.Load().Records.Count == 2, "Skipped sweeps must not create raw records");
 }
 ));
-tests.Add(("Legacy IMDb-only episode records survive restart without absorbing distinct episodes", async () =>
+tests.Add(("An observed legacy IMDb-only record keeps its date and learns a strong alias", async () =>
 {
-    using var f = new Fixture(); var state = new LedgerState();
+    using var f = new Fixture(); var series = f.Series("1501"); series.ProviderIds.Clear();
+    var replacement = f.Episode(series, 1, 1, old);
+    var state = new LedgerState();
     var legacy = new AddedRecord { Keys = new() { "episode:imdb=tt0015001" }, FirstAddedUtc = old };
     state.Records.Add(legacy.Id, legacy); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+    state.Observations[replacement.Id.ToString("N")] = new() { RecordId = legacy.Id, LastDateUtc = old };
     f.Store.Save(state); f.Restart();
-    var series = f.Series("1501"); series.ProviderIds.Clear();
-    var replacement = f.Episode(series, 1, 1, recent); replacement.SetProviderId(MetadataProvider.Imdb, "tt0015001");
-    await f.Service.ReconcileAsync(default);
-    Check(replacement.DateCreated == old && replacement.Writes == 1, "A legacy IMDb-only replacement must keep its recorded date");
+    replacement.DateCreated = recent; replacement.SetProviderId(MetadataProvider.Imdb, "tt0015001");
+    Check(await f.Event(replacement) == "Restored" && replacement.DateCreated == old && replacement.Writes == 1,
+        "An observed legacy IMDb-only replacement must keep its recorded date");
     var saved = f.Store.Load();
     Check(saved.Records.ContainsKey(legacy.Id) && saved.Records[legacy.Id].FirstAddedUtc == old,
         "Legacy record ID and date must survive");
     Check(saved.Records[legacy.Id].Keys.Contains("episode:imdb=tt0015001"), "The legacy raw IMDb key must be retained");
     replacement.DateCreated = recent.AddDays(1); replacement.SetProviderId(MetadataProvider.Tmdb, "15001");
     Check(await f.Event(replacement) == "Restored", "Later strong alias enrichment must stay on the same record");
-    Check(f.Store.Load().Records[legacy.Id].Keys.Contains("episode:tmdb=15001"), "A later strong alias must be learned");
-    var distinct = f.Episode(f.Series("1502"), 1, 1, recent.AddDays(2));
-    distinct.SetProviderId(MetadataProvider.Imdb, "tt0015001"); distinct.SetProviderId(MetadataProvider.Tmdb, "15002");
-    await f.Service.ReconcileAsync(default);
-    Check(distinct.DateCreated == recent.AddDays(2) && distinct.Writes == 0, "A distinct episode sharing legacy IMDb must stay new");
-    Check(f.Store.Load().Records.Count == 2, "A distinct episode must get its own record");
-    Check(f.Store.Load().Records[legacy.Id].FirstAddedUtc == old, "Existing legacy history must not be reassigned");
+    saved = f.Store.Load();
+    Check(saved.Records[legacy.Id].Keys.Contains("episode:tmdb=15001"), "A later strong alias must be learned");
+    Check(saved.Records.Count == 1, "Observed legacy enrichment must not add a record");
+}
+));
+tests.Add(("A legacy raw baseline is never transferred to an unobserved IMDb-only item", async () =>
+{
+    foreach (var (strongFirst, incremental) in new[] { (true, false), (false, false), (true, true), (false, true) })
+    {
+        using var f = new Fixture(); var series = f.Series("1901"); series.ProviderIds.Clear();
+        var state = new LedgerState();
+        var legacy = new AddedRecord { Keys = new() { "episode:imdb=tt0019001" }, FirstAddedUtc = old };
+        state.Records.Add(legacy.Id, legacy); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+        f.Store.Save(state); f.Restart();
+        var bare = f.Episode(series, 1, 1, recent); bare.SetProviderId(MetadataProvider.Imdb, "tt0019001");
+        var strong = f.Episode(series, 1, 2, recent.AddDays(1));
+        strong.SetProviderId(MetadataProvider.Imdb, "tt0019001"); strong.SetProviderId(MetadataProvider.Tmdb, "19001");
+        if (incremental)
+            foreach (var item in strongFirst ? new[] { strong, bare } : new[] { bare, strong })
+                Check(await f.Event(item) == (item == strong ? "Recorded" : "Identity conflict"),
+                    "Only the strong-keyed item may be recorded next to a legacy raw baseline");
+        else await f.Service.ReconcileAsync(default);
+        var saved = f.Store.Load();
+        Check(bare.DateCreated == recent && bare.Writes == 0, "The bare item must keep its date and receive no write");
+        Check(strong.DateCreated == recent.AddDays(1) && strong.Writes == 0, "The strong item must keep its date and receive no write");
+        Check(saved.Records[legacy.Id].FirstAddedUtc == old
+            && saved.Records[legacy.Id].Keys.SequenceEqual(new[] { "episode:imdb=tt0019001" }),
+            "The legacy record must not gain keys or change date");
+        Check(saved.Records.Count == 2, "Only the strong item may add a record");
+        Check(!saved.Observations.ContainsKey(bare.Id.ToString("N")), "The bare item must stay unobserved");
+        Check(saved.Observations.TryGetValue(strong.Id.ToString("N"), out var observed)
+            && observed.RecordId != legacy.Id, "The strong item must be observed on its own record");
+    }
+}
+));
+tests.Add(("Initializing unobserved raw IMDb dates is order independent", async () =>
+{
+    var orders = new[] { new[] { 0, 1, 2 }, new[] { 0, 2, 1 }, new[] { 1, 0, 2 }, new[] { 1, 2, 0 }, new[] { 2, 0, 1 }, new[] { 2, 1, 0 } };
+    foreach (var order in orders)
+    {
+        using var f = new Fixture(); var series = f.Series("1902"); series.ProviderIds.Clear();
+        var dates = new[] { recent, old, recent.AddDays(1) }; var items = new TestEpisode[3];
+        foreach (var index in order)
+        {
+            var item = f.Episode(series, 1, index + 1, dates[index]);
+            item.SetProviderId(MetadataProvider.Imdb, "tt0019002");
+            if (index == 2) item.SetProviderId(MetadataProvider.Tmdb, "19002");
+            items[index] = item;
+        }
+        await f.Service.InitializeAsync(default);
+        var state = f.Store.Load();
+        Check(state.Records.Count == 1, "Unobserved raw-only episodes must not seed records");
+        Check(state.Records.Values.Single().FirstAddedUtc == recent.AddDays(1)
+            && state.Records.Values.Single().Keys.Contains("episode:tmdb=19002"),
+            "Only the confirmed strong identity may seed a baseline");
+        Check(items.All(i => i.Writes == 0), "Initialization must not write dates");
+        Check(items[0].DateCreated == recent && items[1].DateCreated == old && items[2].DateCreated == recent.AddDays(1),
+            "Initialization must not rewrite dates");
+        Check(!state.Observations.ContainsKey(items[0].Id.ToString("N"))
+            && !state.Observations.ContainsKey(items[1].Id.ToString("N")), "Raw-only items must not be pinned");
+        Check(state.Observations.ContainsKey(items[2].Id.ToString("N")), "The strong item must be observed");
+    }
+}
+));
+tests.Add(("An unobserved strong-keyed replacement can regain its strong ID", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("1903"); series.ProviderIds.Clear();
+    var original = f.Episode(series, 1, 1, old);
+    original.SetProviderId(MetadataProvider.Imdb, "tt0019003"); original.SetProviderId(MetadataProvider.Tmdb, "19003");
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(original);
+    var bare = f.Episode(series, 1, 1, recent); bare.SetProviderId(MetadataProvider.Imdb, "tt0019003");
+    Check(await f.Event(bare) == "Identity conflict", "A replacement losing strong IDs must not seed a raw baseline");
+    var saved = f.Store.Load();
+    Check(saved.Records.Count == 1 && !saved.Observations.ContainsKey(bare.Id.ToString("N")),
+        "A skipped raw replacement must not create or pin a record");
+    Check(bare.DateCreated == recent && bare.Writes == 0, "A skipped raw replacement must keep its date");
+    bare.SetProviderId(MetadataProvider.Tmdb, "19003");
+    Check(await f.Event(bare) == "Restored" && bare.DateCreated == old && bare.Writes == 1,
+        "Regained strong IDs must match the original record");
+    saved = f.Store.Load();
+    Check(saved.Records.Count == 1 && saved.Observations[bare.Id.ToString("N")].RecordId == saved.Records.Keys.Single(),
+        "The regained strong identity must pin the original record");
+}
+));
+tests.Add(("Pending writes without observations remain recoverable", async () =>
+{
+    {
+        using var f = new Fixture(); var series = f.Series("1904"); series.ProviderIds.Clear();
+        var item = f.Episode(series, 1, 1, recent); item.SetProviderId(MetadataProvider.Imdb, "tt0019004");
+        var state = new LedgerState();
+        var record = new AddedRecord { Keys = new() { "episode:imdb=tt0019004" }, FirstAddedUtc = old };
+        state.Records.Add(record.Id, record); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+        state.Writes[item.Id.ToString("N")] = new()
+        {
+            ItemId = item.Id.ToString("N"), RecordId = record.Id, OriginalDateUtc = recent,
+            AppliedDateUtc = old, PreviousDateUtc = recent, PendingWrite = true
+        };
+        f.Store.Save(state); f.Restart();
+        var saves = f.Store.Saves;
+        var preview = await f.Service.PreviewAsync(default);
+        Check(preview.Single().Action == "Restore" && f.Store.Saves == saves && item.Writes == 0,
+            "Preview must agree with pending recovery without writing");
+        var result = await f.Service.ReconcileAsync(default);
+        Check(result.Restored == 1 && item.DateCreated == old && item.Writes == 1,
+            "Reconcile must finish a pending write through journal ownership");
+        Check(f.Store.Load().Observations[item.Id.ToString("N")].RecordId == record.Id,
+            "A completed retry must restore the observation");
+    }
+    {
+        using var f = new Fixture(); var series = f.Series("1905"); series.ProviderIds.Clear();
+        var item = f.Episode(series, 1, 1, old); item.SetProviderId(MetadataProvider.Imdb, "tt0019005");
+        var state = new LedgerState();
+        var record = new AddedRecord { Keys = new() { "episode:imdb=tt0019005" }, FirstAddedUtc = old };
+        state.Records.Add(record.Id, record); state.InitializedScopes.Add(f.Folder.Id.ToString("N") + ":Episode");
+        state.Writes[item.Id.ToString("N")] = new()
+        {
+            ItemId = item.Id.ToString("N"), RecordId = record.Id, OriginalDateUtc = recent,
+            AppliedDateUtc = old, PreviousDateUtc = recent, PendingWrite = true
+        };
+        f.Store.Save(state); f.Restart();
+        Check((await f.Service.RollbackAsync(default)).Restored == 1 && item.DateCreated == recent,
+            "Rollback must restore a pending write through journal ownership");
+        Check(f.Store.Load().Writes.Count == 0 && f.Store.Load().Observations[item.Id.ToString("N")].RecordId == record.Id,
+            "Rollback must remove the journal and record its observation");
+    }
 }
 ));
 tests.Add(("Shared IMDb records keep manual dates and reject same-item reidentification", async () =>
