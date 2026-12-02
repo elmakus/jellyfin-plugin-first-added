@@ -21,18 +21,23 @@ public static class IdentityBuilder
             return keys.Count == 0 ? null : new("Movie", keys.Order(StringComparer.Ordinal).ToList());
         }
         if (item is not Episode episode) return null;
-        // A combined episode file cannot represent different first-added dates for each episode.
-        // Preserve it rather than hiding a newly acquired episode when a pack is split/merged.
-        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0
-            || (episode.IndexNumberEnd is { } end && end != episode.IndexNumber)) return null;
-        AddProviderKeys(keys, "episode", item);
+        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0) return null;
+        var first = episode.IndexNumber.Value;
+        var last = episode.IndexNumberEnd ?? first;
+        if (last < first) return null;
+        var combined = last > first;
+        // A combined file's own provider IDs can describe only its first episode, so ranges
+        // identify themselves by series, season and range instead of aliasing one episode.
+        if (!combined) AddProviderKeys(keys, "episode", item);
         if (library.GetItemById(episode.SeriesId) is Series series)
         {
             var seriesKeys = new List<string>();
             AddProviderKeys(seriesKeys, "series", series);
+            var range = ":s" + episode.ParentIndexNumber.Value.ToString(CultureInfo.InvariantCulture)
+                + ":e" + first.ToString(CultureInfo.InvariantCulture)
+                + (combined ? "-e" + last.ToString(CultureInfo.InvariantCulture) : string.Empty);
             foreach (var key in seriesKeys)
-                keys.Add("episode:" + key + ":s" + episode.ParentIndexNumber.Value.ToString(CultureInfo.InvariantCulture)
-                    + ":e" + episode.IndexNumber.Value.ToString(CultureInfo.InvariantCulture));
+                keys.Add("episode:" + key + range);
         }
         return keys.Count == 0 ? null : new("Episode", keys.Order(StringComparer.Ordinal).ToList());
     }
