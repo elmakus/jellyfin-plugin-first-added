@@ -27,10 +27,15 @@ public sealed class LedgerStore : ILedgerStore
         var keys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (id, record) in state.Records)
         {
-            if (id != record.Id || !Guid.TryParseExact(id, "N", out _) || !ValidDate(record.FirstAddedUtc) || record.Keys.Count == 0
-                || record.Keys.Any(k => string.IsNullOrWhiteSpace(k) || k.IndexOf('=') <= 0
-                    || k.IndexOf('=') != k.LastIndexOf('=') || k.EndsWith('=') || !keys.Add(k)))
+            if (id != record.Id || !Guid.TryParseExact(id, "N", out _) || !ValidDate(record.FirstAddedUtc) || record.Keys.Count == 0)
                 throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
+            var recordKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var key in record.Keys)
+                // Shared episode IMDb aliases are intentional; every other key must be globally unique.
+                if (string.IsNullOrWhiteSpace(key) || key.IndexOf('=') <= 0
+                    || key.IndexOf('=') != key.LastIndexOf('=') || key.EndsWith('=') || !recordKeys.Add(key)
+                    || (!keys.Add(key) && !IdentityBuilder.IsWeakKey(key)))
+                    throw new InvalidDataException("Invalid or conflicting identity in the First Added ledger.");
         }
         if (state.Observations.Any(o => !Guid.TryParseExact(o.Key, "N", out _) || !state.Records.ContainsKey(o.Value.RecordId)
                 || !ValidDate(o.Value.LastDateUtc))
