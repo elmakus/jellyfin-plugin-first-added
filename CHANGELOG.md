@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1.1 (fork)
+
+- Preserve exact combined episode ranges without inheriting dates across split or merged identities.
+- Keep distinct episodes with shared IMDb aliases separate; skip unobserved IMDb-only episodes until stronger metadata is available.
+- Explain skipped items and identity conflicts in Preview.
+- Keep the original plugin GUID and existing ledger; back up the ledger before upgrading.
+
 ## 0.1.1.0
 
 - Add the First Added calendar and play logo to the README and plugin catalogue.

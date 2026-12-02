@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,7 +35,8 @@ class PackageTests(unittest.TestCase):
 
     def test_archive_and_catalogue_match(self):
         self.assertEqual(self.run_package().returncode, 0)
-        archive = self.root / "dist/first-added_0.1.1.0.zip"
+        version = ET.parse(self.root / "Jellyfin.Plugin.FirstAdded/Jellyfin.Plugin.FirstAdded.csproj").findtext(".//AssemblyVersion")
+        archive = self.root / f"dist/first-added_{version}.zip"
         payload = archive.read_bytes()
         with zipfile.ZipFile(archive) as package:
             self.assertEqual(sorted(package.namelist()), ["Jellyfin.Plugin.FirstAdded.dll", "LICENSE"])
@@ -49,7 +51,8 @@ class PackageTests(unittest.TestCase):
         entry = catalogue[0]["versions"][0]
         self.assertEqual(entry["checksum"], hashlib.md5(payload).hexdigest())
         self.assertEqual(entry["targetAbi"], "12.0.0.0")
-        self.assertEqual(entry["sourceUrl"], "https://github.com/example/plugin/releases/download/v0.1.1.0/" + archive.name)
+        self.assertEqual(entry["version"], version)
+        self.assertEqual(entry["sourceUrl"], f"https://github.com/example/plugin/releases/download/v{version}/" + archive.name)
 
     def test_private_build_path_is_rejected(self):
         dll = self.root / "Jellyfin.Plugin.FirstAdded/bin/Release/net10.0/Jellyfin.Plugin.FirstAdded.dll"

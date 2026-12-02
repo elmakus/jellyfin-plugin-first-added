@@ -45,8 +45,8 @@ metadata = {
     "owner": repository.split("/")[0],
     "targetAbi": "12.0.0.0",
     "version": version,
-    "changelog": "Add the First Added logo to the README and plugin catalogue, including catalogue images for forked repositories.",
-    "timestamp": "2026-11-02T00:00:00Z",
+    "changelog": "Preserve exact combined episode ranges, disambiguate shared episode IMDb IDs, and explain skipped items and conflicts in Preview.",
+    "timestamp": "2026-12-02T00:00:00Z",
 }
 (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 entry = {key: metadata[key] for key in ("version", "changelog", "targetAbi", "timestamp")}
