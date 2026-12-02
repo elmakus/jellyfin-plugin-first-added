@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Jellyfin.Plugin.FirstAdded;
 
 public sealed class AddedRecord
@@ -5,6 +7,20 @@ public sealed class AddedRecord
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public List<string> Keys { get; set; } = new();
     public DateTime FirstAddedUtc { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DeletionIntent? Deletion { get; set; }
+    // Arr allocates a new database ID when a whole entry is added again.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, int>? LastDeletionIds { get; set; }
+}
+// A whole-title deletion request is not proof that its files have disappeared.
+public sealed class DeletionIntent
+{
+    public List<string> RequestedFolders { get; set; } = new();
+    public List<string> KnownFolders { get; set; } = new();
+    public string Scope { get; set; } = string.Empty;
+    public DateTime RequestedUtc { get; set; }
+    public DateTime? AbsentSinceUtc { get; set; }
 }
 public sealed class ItemObservation
 {

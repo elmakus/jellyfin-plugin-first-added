@@ -2,7 +2,7 @@
 
 # First Added for Jellyfin
 
-Preserve the original date a movie or episode entered your library when a quality upgrade replaces its file. A genuinely new title keeps its current date. No Sonarr or Radarr connection or credentials are needed.
+Preserve the original date a movie or episode entered your library when a quality upgrade replaces its file. A genuinely new title keeps its current date. No Sonarr or Radarr connection or credentials are needed for ordinary date preservation.
 
 This is a community fork of [First Added by idontwantfame](https://github.com/idontwantfame/jellyfin-plugin-first-added), combining upstream PRs [#1](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/1), [#2](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/2) and [#3](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/3). It retains the original plugin GUID and license.
 
@@ -26,7 +26,7 @@ Movies use TMDb, TVDb or IMDb IDs. Single episodes use their own provider IDs an
 
 Preview reports skipped items in the saved library and item-type selection with the reason, such as a missing path, missing or invalid episode numbering, an invalid episode range, a combined range without a series identity, missing provider identity, an insufficient episode IMDb identity or a conflicting identity. Virtual placeholders are excluded by the item query and are not enumerated.
 
-The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions of a confirmed identity records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring a title with a confirmed identity still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
+The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions of a confirmed identity records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring a title with a confirmed identity still uses its recorded date unless an explicitly confirmed whole-entry deletion qualifies for the optional Arr workflow below. Different cuts sharing the same provider identity share a baseline.
 
 Live manual edits to Date added become the baseline by default. Other metadata edits that leave the date unchanged do not change the baseline. Disable that setting to enforce stored dates instead. Fully locked metadata items are always protected. Offline edits made while the plugin is stopped cannot be distinguished from refreshes.
 
@@ -34,9 +34,17 @@ Only the movie or episode's `DateCreated` metadata is updated through Jellyfin's
 
 **Already lost dates cannot be inferred from a replacement file.** Initialize before future upgrades; this version does not import historic Sonarr/Radarr acquisition dates.
 
+## Optional Arr whole-entry deletion workflow
+
+Without an Arr notification, date preservation is unchanged. An administrator-authenticated POST to `/FirstAdded/ArrDelete` accepts the native Radarr `MovieDelete` or Sonarr `SeriesDelete` JSON webhook with `deletedFiles: true`, a positive Arr entry ID, a matching strong provider ID and a title folder directly under a selected library root. `Test` and unrelated events make no changes. Use only the existing trusted local server and an authorized Jellyfin credential; do not expose a public unauthenticated endpoint. Configure only whole-entry deletion notifications, not upgrade/file-delete notifications.
+
+The notification records intent, not proof that files have been deleted. The plugin waits until the affected title folders are absent, all known copies across selected libraries have been explicitly accounted for and none remain indexed, and all selected library roots are readable and nonempty. A whole movie/series removal event or hourly reconciliation confirms absence. Unconfirmed requests expire after two hours; repeated or older Arr entry IDs for a folder cannot re-arm a completed request. If metadata, folders, storage or identity are ambiguous, the original date is kept. The first two hours from confirmed absence preserve the old date; after that, a returning item with a new native Jellyfin date can establish a new acquisition. This uses the observed disappearance time, not an unverified webhook timestamp. It cannot recover an absence never observed by Jellyfin, and a reused old date is preserved conservatively. Unknown or direct filesystem removals do not start this timer.
+
+Episodes and exact combined ranges have independent records even when an entire series is removed. Older journals are retained but no longer apply to a new acquisition; pending writes or rollback block the reset. Initialization and global rollback cancel outstanding deletion intents. This is intended for local libraries using individual title folders and stable Arr entry IDs; an unavailable or empty library root blocks confirmation. No file deletion or additional Arr API access is performed by the plugin.
+
 ## Recovery and storage
 
-The private `first-added` folder under Jellyfin's data directory contains `ledger.json` and a previous-state backup. It stores provider identities, Jellyfin item IDs, timestamps, initialized scopes and a recovery journal; no media names, paths or external credentials. Include this folder in your server backups. Runtime state is never part of a release archive.
+The private `first-added` folder under Jellyfin's data directory contains `ledger.json` and a previous-state backup. It stores provider identities, Jellyfin item IDs, timestamps, initialized scopes and a recovery journal; no external credentials. Ordinary preservation stores no titles or paths. When the optional Arr deletion workflow is used, affected title-folder paths (which may contain media names) and Arr entry IDs are retained for confirmation and duplicate detection. Include this folder in your server backups. Runtime state is never part of a release archive.
 
 Each metadata change is journaled and flushed to disk before writing to Jellyfin. Failed writes remain retryable after restart. Preview labels outstanding writes as Write pending. A missing primary ledger with a previous backup is treated as invalid state. Invalid state fails closed; inspect the server log, stop Jellyfin and restore a known-good ledger backup before restarting. The previous-state file is a convenience, not a substitute for independent backups.
 

@@ -22,6 +22,8 @@ public sealed class FirstAddedService
     private readonly ILedgerStore _store;
     private readonly Func<PluginConfiguration> _configuration;
     private LedgerState? _state;
+    private readonly TimeProvider _clock;
+    private static readonly TimeSpan Grace = TimeSpan.FromHours(2);
     private sealed class CapturedEdit(DateTime date) { public DateTime Date { get; } = date; }
     private readonly ConcurrentDictionary<Guid, CapturedEdit> _edits = new();
     public void CaptureEdit(Guid id, DateTime date, ItemUpdateType reason)
@@ -32,8 +34,8 @@ public sealed class FirstAddedService
 
     public FirstAddedService(ILibraryManager library, ILedgerStore store)
         : this(library, store, () => Plugin.Instance!.Configuration) { }
-    public FirstAddedService(ILibraryManager library, ILedgerStore store, Func<PluginConfiguration> configuration)
-    { _library = library; _store = store; _configuration = configuration; }
+    public FirstAddedService(ILibraryManager library, ILedgerStore store, Func<PluginConfiguration> configuration, TimeProvider? clock = null)
+    { _library = library; _store = store; _configuration = configuration; _clock = clock ?? TimeProvider.System; }
 
     private LedgerState State
     {
@@ -132,6 +134,194 @@ public sealed class FirstAddedService
             && current.Keys.SequenceEqual(identity.Keys, StringComparer.Ordinal);
     }
 
+    private DateTime Now => _clock.GetUtcNow().UtcDateTime;
+
+    // Only direct children of configured library roots are accepted. A missing or empty
+    // root may be an unavailable mount, so never confirm a deletion in that state.
+    private (string Scope, string[] Roots)? DeletionScope()
+    {
+        var config = _configuration();
+        var folders = _library.GetVirtualFolders()
+            .Where(f => config.LibraryIds.Contains(f.ItemId, StringComparer.Ordinal)).ToList();
+        if (config.LibraryIds.Count == 0 || folders.Select(f => f.ItemId).Distinct().Count() != config.LibraryIds.Distinct().Count()
+            || folders.Any(f => f.Locations is null || f.Locations.Length == 0)) return null;
+        var roots = folders.SelectMany(f => f.Locations).Select(Path.GetFullPath)
+            .Select(Path.TrimEndingDirectorySeparator).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var scope = string.Join("|", config.LibraryIds.Order(StringComparer.Ordinal))
+            + "|" + config.IncludeMovies + "|" + config.IncludeEpisodes + "|" + string.Join("|", roots);
+        return (scope, roots);
+    }
+    private static bool RootsAvailable(string[] roots)
+    {
+        try { return roots.All(root => Directory.EnumerateFileSystemEntries(root).Any()); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+    private static bool FolderAbsent(string folder)
+    {
+        try
+        {
+            return !Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(folder)!)
+                .Any(entry => string.Equals(entry, folder, StringComparison.Ordinal));
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+    private static string? TitleFolder(string? path, string[] roots)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
+        var full = Path.GetFullPath(path);
+        foreach (var root in roots.OrderByDescending(r => r.Length))
+        {
+            var prefix = root + Path.DirectorySeparatorChar;
+            if (!full.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var separator = full.IndexOf(Path.DirectorySeparatorChar, prefix.Length);
+            if (separator > prefix.Length) return full[..separator];
+        }
+        return null;
+    }
+    private static bool AddFolder(List<string> folders, string folder)
+    {
+        if (folders.Contains(folder, StringComparer.Ordinal)) return false;
+        folders.Add(folder);
+        return true;
+    }
+    private static bool ProviderAgrees(AddedRecord record, string prefix, string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return true;
+        return record.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
+            .All(k => k == prefix + id || k.StartsWith(prefix + id + ":", StringComparison.Ordinal));
+    }
+    private bool HasPendingWrite(AddedRecord record) => State.Writes.Values.Any(w =>
+        w.RecordId == record.Id && (w.PendingWrite || w.PendingRollback));
+
+    // Include locked copies and previously observed IDs, even if provider metadata now conflicts.
+    // A weak episode IMDb alias by itself is not proof of another copy.
+    private Dictionary<string, List<BaseItem>> PresentCopies(IReadOnlyList<BaseItem> items)
+    {
+        var present = new Dictionary<string, List<BaseItem>>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            var kind = item is Movie ? "Movie" : item is Episode ? "Episode" : null;
+            if (kind is null || Scopes(item, kind).Count == 0) continue;
+            var identity = IdentityBuilder.Build(item, _library);
+            var ids = identity?.Keys.Where(k => !IdentityBuilder.IsWeakKey(k)).SelectMany(Lookup)
+                .Select(r => r.Id).ToHashSet(StringComparer.Ordinal) ?? new(StringComparer.Ordinal);
+            if (State.Observations.TryGetValue(Id(item), out var observed)) ids.Add(observed.RecordId);
+            foreach (var id in ids)
+            {
+                if (!present.TryGetValue(id, out var copies)) present[id] = copies = new();
+                copies.Add(item);
+            }
+        }
+        return present;
+    }
+    public Task<int> RequestDeletionAsync(ArrDeletion request, CancellationToken ct) => Exclusive(() =>
+    {
+        if (!_configuration().Enabled || !request.DeletedFiles) return Task.FromResult(0);
+        var movie = string.Equals(request.EventType, "MovieDelete", StringComparison.OrdinalIgnoreCase)
+            && request.Movie is { TmdbId: > 0, Id: > 0 } && _configuration().IncludeMovies;
+        var series = string.Equals(request.EventType, "SeriesDelete", StringComparison.OrdinalIgnoreCase)
+            && request.Series is { TvdbId: > 0, Id: > 0 } && _configuration().IncludeEpisodes;
+        if (!movie && !series) return Task.FromResult(0);
+        var path = movie ? request.Movie!.FolderPath : request.Series!.Path;
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return Task.FromResult(0);
+        string folder;
+        try { folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); }
+        catch (ArgumentException) { return Task.FromResult(0); }
+        catch (NotSupportedException) { return Task.FromResult(0); }
+        var scope = DeletionScope();
+        if (scope is null || !scope.Value.Roots.Contains(Path.GetDirectoryName(folder), StringComparer.Ordinal)
+            || !RootsAvailable(scope.Value.Roots)) return Task.FromResult(0);
+        var kind = movie ? "Movie" : "Episode";
+        if (!_configuration().LibraryIds.Any(id => State.InitializedScopes.Contains(id + ":" + kind)))
+            return Task.FromResult(0);
+
+        var key = movie ? "movie:tmdb=" + request.Movie!.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : "episode:series:tvdb=" + request.Series!.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":";
+        var candidates = State.Records.Values.Where(r => movie
+            ? r.Keys.Contains(key, StringComparer.Ordinal) && ProviderAgrees(r, "movie:imdb=", request.Movie!.ImdbId)
+            : r.Keys.Any(k => k.StartsWith(key, StringComparison.Ordinal))
+                && ProviderAgrees(r, "episode:series:tvdb=", request.Series!.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                && ProviderAgrees(r, "episode:series:imdb=", request.Series.ImdbId)
+                && ProviderAgrees(r, "episode:series:tmdb=", request.Series.TmdbId > 0
+                    ? request.Series.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null)).ToList();
+        var items = Items();
+        var present = PresentCopies(items);
+        var now = Now;
+        var arrId = movie ? request.Movie!.Id : request.Series!.Id;
+        var count = 0;
+        foreach (var record in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (HasPendingWrite(record) || record.Deletion?.AbsentSinceUtc is not null
+                || (record.LastDeletionIds?.GetValueOrDefault(folder) ?? 0) >= arrId) continue;
+            var copies = present.GetValueOrDefault(record.Id);
+            var known = copies?.Select(item => TitleFolder(item.Path, scope.Value.Roots)).ToList() ?? new();
+            if (known.Any(path => path is null)) continue;
+            var deletion = record.Deletion;
+            if (deletion is null || deletion.Scope != scope.Value.Scope || now - deletion.RequestedUtc >= Grace)
+                deletion = record.Deletion = new() { Scope = scope.Value.Scope, RequestedUtc = now };
+            AddFolder(deletion.RequestedFolders, folder);
+            AddFolder(deletion.KnownFolders, folder);
+            foreach (var knownFolder in known) AddFolder(deletion.KnownFolders, knownFolder!);
+            (record.LastDeletionIds ??= new(StringComparer.Ordinal))[folder] = arrId;
+            count++;
+        }
+        if (count > 0) _store.Save(State);
+        ConfirmDeletions(items, ct);
+        return Task.FromResult(count);
+    }, ct);
+
+    private void ConfirmDeletions(IReadOnlyList<BaseItem> items, CancellationToken ct)
+    {
+        var pending = State.Records.Values.Where(r => r.Deletion is { AbsentSinceUtc: null }).ToList();
+        if (pending.Count == 0) return;
+        var scope = DeletionScope();
+        var now = Now;
+        var available = scope is not null && RootsAvailable(scope.Value.Roots);
+        var present = PresentCopies(items);
+        var changed = false;
+        foreach (var record in pending)
+        {
+            ct.ThrowIfCancellationRequested();
+            var deletion = record.Deletion!;
+            var copies = present.GetValueOrDefault(record.Id);
+            // Never let an unconfirmed old notification arm a future unrelated disappearance.
+            if (now - deletion.RequestedUtc >= Grace || scope?.Scope != deletion.Scope || HasPendingWrite(record)
+                || copies?.Any(item => Date(item) > deletion.RequestedUtc) == true)
+            {
+                record.Deletion = null;
+                changed = true;
+            }
+            else if (scope is { } currentScope)
+            {
+                var known = copies?.Select(item => TitleFolder(item.Path, currentScope.Roots)).ToList() ?? new();
+                if (known.Any(folder => folder is null))
+                {
+                    record.Deletion = null;
+                    changed = true;
+                    continue;
+                }
+                foreach (var folder in known) changed |= AddFolder(deletion.KnownFolders, folder!);
+                if (available && (copies is null || copies.Count == 0)
+                    && deletion.KnownFolders.All(folder => deletion.RequestedFolders.Contains(folder, StringComparer.Ordinal))
+                    && deletion.RequestedFolders.All(FolderAbsent))
+                {
+                    deletion.AbsentSinceUtc = now;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) _store.Save(State);
+    }
+
+    private bool IsNewAcquisition(AddedRecord record, BaseItem item, DateTime date) =>
+        record.Deletion?.AbsentSinceUtc is { } absent && Now - absent >= Grace
+        && date - absent >= Grace && date <= Now && File.Exists(item.Path)
+        && !HasPendingWrite(record) && DeletionScope() is { } scope
+        && scope.Scope == record.Deletion.Scope && RootsAvailable(scope.Roots);
+
     public Task<object> StatusAsync(CancellationToken ct) => Exclusive<object>(() => Task.FromResult<object>(new
     {
         Libraries = _library.GetVirtualFolders().Select(f => new { Id = f.ItemId, f.Name }).ToList(),
@@ -139,6 +329,8 @@ public sealed class FirstAddedService
         Backups = State.Writes.Count,
         InitializedScopes = State.InitializedScopes.Order(StringComparer.Ordinal).ToList(),
         PendingWrites = State.Writes.Values.Count(w => w.PendingWrite || w.PendingRollback),
+        PendingDeletions = State.Records.Values.Count(r => r.Deletion is { AbsentSinceUtc: null }),
+        ConfirmedAbsences = State.Records.Values.Count(r => r.Deletion?.AbsentSinceUtc is not null),
     }), ct);
 
     public Task<List<DatePreview>> PreviewAsync(CancellationToken ct) => Exclusive(() =>
@@ -163,7 +355,10 @@ public sealed class FirstAddedService
                 : !initialized ? "Initialize first" : !_configuration().Enabled ? "Disabled"
                 : State.Writes.TryGetValue(Id(item), out var write) && write.PendingRollback ? "Rollback pending"
                 : write?.PendingWrite == true ? "Write pending"
-                : record is null ? "Record new title" : Date(item) == record.FirstAddedUtc ? "Keep" : "Restore";
+                : record is null ? "Record new title"
+                : record.Deletion?.AbsentSinceUtc is not null && !File.Exists(item.Path) ? "Unavailable"
+                : IsNewAcquisition(record, item, Date(item)) ? "Record new acquisition"
+                : Date(item) == record.FirstAddedUtc ? "Keep" : "Restore";
             rows.Add(new(Id(item), item.Name, Date(item), record?.FirstAddedUtc, action, conflictReason));
         }
         return Task.FromResult(rows);
@@ -189,6 +384,7 @@ public sealed class FirstAddedService
             }
             State.Observations[Id(item)] = new() { RecordId = record.Id, LastDateUtc = Date(item) };
         }
+        foreach (var record in State.Records.Values) record.Deletion = null;
         foreach (var library in _configuration().LibraryIds)
         {
             if (_configuration().IncludeMovies) State.InitializedScopes.Add(library + ":Movie");
@@ -202,14 +398,23 @@ public sealed class FirstAddedService
     {
         var recorded = 0; var restored = 0; var skipped = 0;
         if (!_configuration().Enabled) return new RunResult(0, 0, 0);
+        var items = Items();
+        ConfirmDeletions(items, ct);
         // Seed new identities from their oldest eligible copy in this sweep.
-        foreach (var item in Items().OrderBy(Date))
+        foreach (var item in items.OrderBy(Date))
         {
             ct.ThrowIfCancellationRequested();
             var result = await Process(item, ItemUpdateType.None, null, ct).ConfigureAwait(false);
             if (result == "Recorded") recorded++; else if (result == "Restored") restored++; else skipped++;
         }
         return new RunResult(recorded, restored, skipped);
+    }, ct);
+
+    public Task<int> ConfirmRemovalAsync(CancellationToken ct) => Exclusive(() =>
+    {
+        if (_configuration().Enabled && State.Records.Values.Any(r => r.Deletion is { AbsentSinceUtc: null }))
+            ConfirmDeletions(Items(), ct);
+        return Task.FromResult(0);
     }, ct);
 
     public Task<string> ProcessEventAsync(Guid itemId, DateTime capturedDate, ItemUpdateType reason, CancellationToken ct)
@@ -242,6 +447,28 @@ public sealed class FirstAddedService
         }
         State.Writes.TryGetValue(id, out var backup);
         if (backup?.PendingRollback == true) return "Rollback pending";
+        if (record.Deletion is { } deletion)
+        {
+            if (deletion.AbsentSinceUtc is not null && !File.Exists(item.Path))
+                return "Unavailable";
+            if (IsNewAcquisition(record, item, date))
+            {
+                record.FirstAddedUtc = date;
+                record.Deletion = null;
+                // Old journals belong to the previous acquisition, never undo the new baseline.
+                foreach (var oldWrite in State.Writes.Values.Where(w => w.RecordId == record.Id))
+                    oldWrite.ManualOverride = true;
+                State.Observations[id] = new() { RecordId = record.Id, LastDateUtc = date };
+                AddKeys(record, identity);
+                _store.Save(State);
+                return Complete("Recorded");
+            }
+            if (deletion.AbsentSinceUtc is not null || (date > deletion.RequestedUtc && File.Exists(item.Path)))
+            {
+                record.Deletion = null;
+                _store.Save(State);
+            }
+        }
         if (_configuration().RespectManualDateEdits && reason.HasFlag(ItemUpdateType.MetadataEdit)
             && State.Observations.TryGetValue(id, out var observed) && observed.LastDateUtc != date
             && (backup is null || date != backup.AppliedDateUtc))
@@ -291,6 +518,7 @@ public sealed class FirstAddedService
     public Task<RunResult> RollbackAsync(CancellationToken ct) => Exclusive(async () =>
     {
         State.InitializedScopes.Clear();
+        foreach (var record in State.Records.Values) record.Deletion = null;
         _store.Save(State); // No later event or task can reapply rolled-back dates.
         var restored = 0; var skipped = 0;
         foreach (var (id, backup) in State.Writes.ToList())

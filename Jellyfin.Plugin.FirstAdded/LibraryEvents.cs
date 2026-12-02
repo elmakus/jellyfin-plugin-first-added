@@ -7,7 +7,7 @@ namespace Jellyfin.Plugin.FirstAdded;
 
 public sealed class LibraryEvents : BackgroundService
 {
-    private sealed record Change(Guid Id, DateTime Date, ItemUpdateType Reason);
+    private sealed record Change(Guid Id, DateTime Date, ItemUpdateType Reason, bool Removed = false);
     private readonly Channel<Change> _changes = Channel.CreateUnbounded<Change>(new() { SingleReader = true });
     private readonly ILibraryManager _library;
     private readonly FirstAddedService _service;
@@ -18,10 +18,17 @@ public sealed class LibraryEvents : BackgroundService
     {
         _library.ItemAdded += Added;
         _library.ItemUpdated += Updated;
+        _library.ItemRemoved += Removed;
         return base.StartAsync(ct);
     }
     private void Added(object? sender, ItemChangeEventArgs args) => Enqueue(args, ItemUpdateType.None);
     private void Updated(object? sender, ItemChangeEventArgs args) => Enqueue(args, args.UpdateReason);
+    private void Removed(object? sender, ItemChangeEventArgs args)
+    {
+        // Arr's whole-series removal is handled once, not once per episode.
+        if (args.Item is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Series)
+            _changes.Writer.TryWrite(new(args.Item.Id, default, ItemUpdateType.None, Removed: true));
+    }
     private void Enqueue(ItemChangeEventArgs args, ItemUpdateType reason)
     {
         if (args.Item is not MediaBrowser.Controller.Entities.Movies.Movie
@@ -36,7 +43,11 @@ public sealed class LibraryEvents : BackgroundService
         {
             await foreach (var change in _changes.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
-                try { await _service.ProcessEventAsync(change.Id, change.Date, change.Reason, stoppingToken).ConfigureAwait(false); }
+                try
+                {
+                    if (change.Removed) await _service.ConfirmRemovalAsync(stoppingToken).ConfigureAwait(false);
+                    else await _service.ProcessEventAsync(change.Id, change.Date, change.Reason, stoppingToken).ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
                 catch (Exception ex) { _logger.LogError(ex, "First Added could not process a library event; preservation will retry on the next run."); }
             }
@@ -47,6 +58,7 @@ public sealed class LibraryEvents : BackgroundService
     {
         _library.ItemAdded -= Added;
         _library.ItemUpdated -= Updated;
+        _library.ItemRemoved -= Removed;
         _changes.Writer.TryComplete();
         await base.StopAsync(ct).ConfigureAwait(false);
     }
@@ -54,6 +66,7 @@ public sealed class LibraryEvents : BackgroundService
     {
         _library.ItemAdded -= Added;
         _library.ItemUpdated -= Updated;
+        _library.ItemRemoved -= Removed;
         base.Dispose();
     }
 }
