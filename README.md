@@ -24,7 +24,7 @@ Library events handle subsequent imports and updates. An hourly scheduled task c
 
 ## Matching and dates
 
-Movies use TMDb, TVDb or IMDb IDs. Episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined multi-episode files are skipped conservatively.
+Movies use TMDb, TVDb or IMDb IDs. Single episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Combined multi-episode files use a series provider identity plus the season and start/end range: they preserve a date only when that exact range returns. Their first-episode provider IDs are not reused as single-episode aliases, and changed ranges, splits and merges stay unmatched. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined episodes without a reliable series identity or valid range are skipped conservatively.
 
 The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring the same title still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
 

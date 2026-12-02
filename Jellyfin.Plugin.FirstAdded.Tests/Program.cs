@@ -81,16 +81,104 @@ tests.Add(("Episodes match series and numbering, including specials", async () =
     Check(next.DateCreated == recent && unrelated.DateCreated == recent, "New episodes and other series must stay new");
 }
 ));
-tests.Add(("Unidentified, virtual, combined and invalid items are skipped", async () =>
+tests.Add(("Combined episodes match only the same series, season and range", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("310");
+    var original = f.Episode(series, 1, 1, old); original.IndexNumberEnd = 3;
+    original.SetProviderId(MetadataProvider.Tmdb, "9910");
+    await f.Service.InitializeAsync(default);
+    f.Restart();
+    Check(f.Store.Load().Records.Count == 1 && original.Writes == 0, "A stable combined range must survive restart");
+    f.Items.Remove(original);
+    var replacement = f.Episode(series, 1, 1, recent); replacement.IndexNumberEnd = 3;
+    replacement.Path = "/media/renamed-combined.mkv"; replacement.SetProviderId(MetadataProvider.Tmdb, "9911");
+    var otherRange = f.Episode(series, 1, 1, recent); otherRange.IndexNumberEnd = 2;
+    var otherSeason = f.Episode(series, 2, 1, recent); otherSeason.IndexNumberEnd = 3;
+    var otherSeries = f.Series("311");
+    var otherSeriesRange = f.Episode(otherSeries, 1, 1, recent); otherSeriesRange.IndexNumberEnd = 3;
+    await f.Service.ReconcileAsync(default);
+    Check(replacement.DateCreated == old && replacement.Writes == 1,
+        "An identical range must survive path, item ID and first-episode provider changes");
+    Check(otherRange.DateCreated == recent && otherSeason.DateCreated == recent && otherSeriesRange.DateCreated == recent,
+        "A changed range, season or series must stay new");
+    Check(f.Store.Load().Records.Count == 4, "Distinct ranges must not share a record");
+}
+));
+tests.Add(("Splitting or merging combined ranges never transfers dates", async () =>
+{
+    using var split = new Fixture(); var splitSeries = split.Series("320");
+    var combined = split.Episode(splitSeries, 1, 1, old); combined.IndexNumberEnd = 2;
+    combined.SetProviderId(MetadataProvider.Tmdb, "9920");
+    await split.Service.InitializeAsync(default); split.Items.Remove(combined);
+    var first = split.Episode(splitSeries, 1, 1, recent); first.SetProviderId(MetadataProvider.Tmdb, "9920");
+    var second = split.Episode(splitSeries, 1, 2, recent);
+    await split.Service.ReconcileAsync(default);
+    Check(first.DateCreated == recent && first.Writes == 0,
+        "The first episode's provider ID must not alias the combined range");
+    Check(second.DateCreated == recent && second.Writes == 0, "Split episodes must stay new");
+
+    using var merge = new Fixture(); var mergeSeries = merge.Series("321");
+    var one = merge.Episode(mergeSeries, 1, 1, old); var two = merge.Episode(mergeSeries, 1, 2, old);
+    await merge.Service.InitializeAsync(default); merge.Items.Remove(one); merge.Items.Remove(two);
+    var merged = merge.Episode(mergeSeries, 1, 1, recent); merged.IndexNumberEnd = 2;
+    await merge.Service.ReconcileAsync(default);
+    Check(merged.DateCreated == recent && merged.Writes == 0, "Merging must not inherit either single episode's date");
+}
+));
+tests.Add(("Changing a combined range in place fails closed and can recover", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("350");
+    var item = f.Episode(series, 1, 1, old); item.IndexNumberEnd = 2;
+    await f.Service.InitializeAsync(default);
+    item.IndexNumberEnd = 3; item.DateCreated = recent;
+    Check(await f.Event(item) == "Identity conflict" && item.Writes == 0,
+        "A changed range on the same item ID must not alias the recorded range");
+    Check(f.Store.Load().Records.Single().Value.Keys.SequenceEqual(new[] { "episode:series:tvdb=350:s1:e1-e2" }),
+        "The original range must remain the only identity");
+    item.IndexNumberEnd = 2;
+    Check(await f.Event(item) == "Restored" && item.DateCreated == old,
+        "Returning to the recorded range must restore its baseline");
+}
+));
+tests.Add(("Combined episodes without a series provider identity are skipped", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("330"); series.ProviderIds.Clear();
+    var combined = f.Episode(series, 1, 1, old); combined.IndexNumberEnd = 2;
+    combined.SetProviderId(MetadataProvider.Tmdb, "9930");
+    await f.Service.InitializeAsync(default); combined.DateCreated = recent;
+    await f.Service.ReconcileAsync(default);
+    Check(f.Store.Load().Records.Count == 0 && combined.Writes == 0,
+        "Episode-level IDs alone must not identify a combined range");
+}
+));
+tests.Add(("Combined range baselines support manual edits and rollback", async () =>
+{
+    using var f = new Fixture(); var series = f.Series("340");
+    var original = f.Episode(series, 2, 5, old); original.IndexNumberEnd = 6;
+    await f.Service.InitializeAsync(default);
+    var manual = old.AddDays(4); original.DateCreated = manual;
+    Check(await f.Event(original, ItemUpdateType.MetadataEdit) == "Manual date retained",
+        "A manual edit to a combined range must become the baseline");
+    f.Items.Remove(original);
+    var replacement = f.Episode(series, 2, 5, recent); replacement.IndexNumberEnd = 6;
+    await f.Service.ReconcileAsync(default);
+    Check(replacement.DateCreated == manual && replacement.Writes == 1,
+        "An identical range must restore the combined manual baseline");
+    var result = await f.Service.RollbackAsync(default);
+    Check(result.Restored == 1 && replacement.DateCreated == recent,
+        "Rollback must restore the replaced combined file's date");
+}
+));
+tests.Add(("Unidentified, virtual and invalid items are skipped", async () =>
 {
     using var f = new Fixture(); var noId = f.Movie(null, old); var virtualMovie = f.Movie("301", old); virtualMovie.IsVirtualItem = true;
     var noPath = f.Movie("302", old); noPath.Path = "";
     var invalidDate = f.Movie("303", DateTime.MinValue); var series = f.Series("304");
-    var combined = f.Episode(series, 1, 1, old); combined.IndexNumberEnd = 2;
+    var invalidRange = f.Episode(series, 1, 3, old); invalidRange.IndexNumberEnd = 2;
     var unknownNumber = f.Episode(series, 1, 2, old); unknownNumber.ParentIndexNumber = null;
     await f.Service.InitializeAsync(default); await f.Service.ReconcileAsync(default);
     Check(f.Store.Load().Records.Count == 0, "Unreliable identities must not enter the ledger");
-    Check(new[] { noId, virtualMovie, noPath, invalidDate }.All(m => m.Writes == 0) && combined.Writes == 0 && unknownNumber.Writes == 0,
+    Check(new[] { noId, virtualMovie, noPath, invalidDate }.All(m => m.Writes == 0) && invalidRange.Writes == 0 && unknownNumber.Writes == 0,
         "Skipped items must never be written");
 }
 ));
