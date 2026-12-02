@@ -11,20 +11,33 @@ public sealed record ItemIdentity(string Kind, List<string> Keys);
 
 public static class IdentityBuilder
 {
-    public static ItemIdentity? Build(BaseItem item, ILibraryManager library)
+    public static ItemIdentity? Build(BaseItem item, ILibraryManager library) => Build(item, library, out _);
+
+    public static ItemIdentity? Build(BaseItem item, ILibraryManager library, out string? reason)
     {
-        if (item.IsVirtualItem || string.IsNullOrWhiteSpace(item.Path)) return null;
+        reason = null;
+        if (item.IsVirtualItem) { reason = "Virtual item"; return null; }
+        if (string.IsNullOrWhiteSpace(item.Path)) { reason = "Missing file path"; return null; }
         var keys = new List<string>();
         if (item is Movie)
         {
             AddProviderKeys(keys, "movie", item);
+            if (keys.Count == 0) reason = "No valid provider identity";
             return keys.Count == 0 ? null : new("Movie", keys.Order(StringComparer.Ordinal).ToList());
         }
         if (item is not Episode episode) return null;
+        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0)
+        {
+            reason = "Missing or invalid episode numbering";
+            return null;
+        }
         // A combined episode file cannot represent different first-added dates for each episode.
         // Preserve it rather than hiding a newly acquired episode when a pack is split/merged.
-        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0
-            || (episode.IndexNumberEnd is { } end && end != episode.IndexNumber)) return null;
+        if (episode.IndexNumberEnd is { } end && end != episode.IndexNumber)
+        {
+            reason = end < episode.IndexNumber.Value ? "Invalid episode range" : "Combined episode range is not supported";
+            return null;
+        }
         AddProviderKeys(keys, "episode", item);
         if (library.GetItemById(episode.SeriesId) is Series series)
         {
@@ -34,6 +47,7 @@ public static class IdentityBuilder
                 keys.Add("episode:" + key + ":s" + episode.ParentIndexNumber.Value.ToString(CultureInfo.InvariantCulture)
                     + ":e" + episode.IndexNumber.Value.ToString(CultureInfo.InvariantCulture));
         }
+        if (keys.Count == 0) reason = "No valid provider identity";
         return keys.Count == 0 ? null : new("Episode", keys.Order(StringComparer.Ordinal).ToList());
     }
     private static void AddProviderKeys(List<string> keys, string kind, BaseItem item)

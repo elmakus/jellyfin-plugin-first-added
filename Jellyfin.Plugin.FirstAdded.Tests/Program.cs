@@ -94,6 +94,90 @@ tests.Add(("Unidentified, virtual, combined and invalid items are skipped", asyn
         "Skipped items must never be written");
 }
 ));
+tests.Add(("Preview explains selected-scope skips without writing", async () =>
+{
+    using var f = new Fixture(); var valid = f.Movie("111", old); var noId = f.Movie(null, old);
+    var noPath = f.Movie("112", old); noPath.Path = "";
+    var virtualMovie = f.Movie("113", old); virtualMovie.IsVirtualItem = true;
+    var series = f.Series("114"); var noNumber = f.Episode(series, 1, 1, old); noNumber.ParentIndexNumber = null;
+    var combined = f.Episode(series, 1, 2, old); combined.IndexNumberEnd = 3;
+    var invalidRange = f.Episode(series, 1, 5, old); invalidRange.IndexNumberEnd = 3;
+    var unselected = f.Movie(null, old); f.MoveTo(unselected, f.OtherFolder);
+    var preview = await f.Service.PreviewAsync(default);
+    var validRow = preview.Single(r => r.ItemId == valid.Id.ToString("N"));
+    Check(validRow.Action == "Initialize first" && validRow.Reason is null, "Valid preview action must remain unchanged");
+    Check(preview.Single(r => r.ItemId == noId.Id.ToString("N")).Reason == "No valid provider identity", "Missing provider identity must be explained");
+    Check(preview.Single(r => r.ItemId == noPath.Id.ToString("N")).Reason == "Missing file path", "Missing path must be explained");
+    Check(preview.All(r => r.ItemId != virtualMovie.Id.ToString("N")), "Virtual placeholders must be excluded by the item query");
+    Check(IdentityBuilder.Build(virtualMovie, f.Library, out var virtualReason) is null && virtualReason == "Virtual item", "Virtual items must remain ineligible");
+    Check(preview.Single(r => r.ItemId == noNumber.Id.ToString("N")).Reason == "Missing or invalid episode numbering", "Invalid numbering must be explained");
+    Check(preview.Single(r => r.ItemId == combined.Id.ToString("N")).Reason == "Combined episode range is not supported", "Combined range must be explained");
+    Check(preview.Single(r => r.ItemId == invalidRange.Id.ToString("N")).Reason == "Invalid episode range", "Invalid range must be distinguished from a combined range");
+    Check(new BaseItem[] { noId, noPath, noNumber, combined, invalidRange }
+        .All(i => preview.Single(r => r.ItemId == i.Id.ToString("N")).Action == "Skipped"), "Skipped rows must use the skipped action");
+    Check(preview.All(r => r.ItemId != unselected.Id.ToString("N")), "Unselected libraries must stay excluded");
+    Check(f.Store.Saves == 0 && !File.Exists(f.LedgerPath), "Preview must not create or save a ledger");
+    Check(new[] { valid, noId, noPath, virtualMovie, unselected }.All(m => m.Writes == 0)
+        && new[] { noNumber, combined, invalidRange }.All(e => e.Writes == 0), "Preview must not write metadata");
+}
+));
+tests.Add(("Preview reports conflicts and respects scope without ledger changes", async () =>
+{
+    using var f = new Fixture(); var a = f.Movie(null, old); a.SetProviderId(MetadataProvider.Imdb, "tt0000401");
+    var b = f.Movie(null, recent); b.SetProviderId(MetadataProvider.Imdb, "tt0000402");
+    await f.Service.InitializeAsync(default);
+    a.DateCreated = recent; a.SetProviderId(MetadataProvider.Imdb, "tt0000402");
+    var otherLibrary = f.Movie(null, old); f.MoveTo(otherLibrary, f.OtherFolder);
+    f.Config.IncludeEpisodes = false; var otherType = f.Episode(f.Series("405"), 1, 1, old);
+    var saves = f.Store.Saves; var ledger = File.ReadAllBytes(f.LedgerPath);
+    var preview = await f.Service.PreviewAsync(default);
+    var conflict = preview.Single(r => r.ItemId == a.Id.ToString("N"));
+    Check(conflict.Action == "Identity conflict" && conflict.Reason == "Item identity changed since it was recorded",
+        "Conflict must retain its action and explain the identity change");
+    Check(preview.Single(r => r.ItemId == b.Id.ToString("N")).Action == "Keep", "Valid actions must remain unchanged");
+    Check(preview.All(r => r.ItemId != otherLibrary.Id.ToString("N") && r.ItemId != otherType.Id.ToString("N")),
+        "Unselected library and item type must stay excluded");
+    Check(f.Store.Saves == saves && File.ReadAllBytes(f.LedgerPath).SequenceEqual(ledger), "Preview must not change the ledger");
+    Check(a.Writes == 0 && b.Writes == 0 && otherLibrary.Writes == 0 && otherType.Writes == 0, "Preview must not write metadata");
+}
+));
+tests.Add(("Preview distinguishes ambiguous and conflicting identities", async () =>
+{
+    using var f = new Fixture();
+    var a = f.Movie(null, old); a.SetProviderId(MetadataProvider.Tmdb, "411"); a.SetProviderId(MetadataProvider.Imdb, "tt0000411");
+    var b = f.Movie(null, old); b.SetProviderId(MetadataProvider.Imdb, "tt0000412");
+    await f.Service.InitializeAsync(default);
+    var ambiguous = f.Movie(null, recent); ambiguous.SetProviderId(MetadataProvider.Tmdb, "411"); ambiguous.SetProviderId(MetadataProvider.Imdb, "tt0000412");
+    var conflicting = f.Movie(null, recent); conflicting.SetProviderId(MetadataProvider.Imdb, "tt0000411"); conflicting.SetProviderId(MetadataProvider.Tmdb, "999");
+    var preview = await f.Service.PreviewAsync(default);
+    Check(preview.Single(r => r.ItemId == ambiguous.Id.ToString("N")).Reason == "Multiple saved records match this identity",
+        "Ambiguous identity must name the multiple-record cause");
+    Check(preview.Single(r => r.ItemId == conflicting.Id.ToString("N")).Reason == "Provider IDs conflict with the saved record",
+        "Provider conflict must name the provider-ID cause");
+}
+));
+tests.Add(("Preview JSON keeps existing fields and omits absent reasons", () =>
+{
+    var keep = JsonSerializer.Serialize(new DatePreview("id", "Name", old, old, "Keep"));
+    Check(keep.Contains("\"Action\":\"Keep\"", StringComparison.Ordinal), "Existing preview fields must remain");
+    Check(!keep.Contains("Reason", StringComparison.Ordinal), "Absent reasons must not change the existing JSON shape");
+    var skipped = JsonSerializer.Serialize(new DatePreview("id", "Name", old, null, "Skipped", "No valid provider identity"));
+    Check(skipped.Contains("No valid provider identity", StringComparison.Ordinal), "Skip reasons must be serialized");
+    return Task.CompletedTask;
+}
+));
+tests.Add(("Preview configuration page uses text output only", () =>
+{
+    using var stream = typeof(Plugin).Assembly.GetManifestResourceStream("Jellyfin.Plugin.FirstAdded.Configuration.configPage.html");
+    Check(stream is not null, "Configuration page must be embedded");
+    using var reader = new StreamReader(stream!);
+    var page = reader.ReadToEnd();
+    Check(!page.Contains("innerHTML", StringComparison.Ordinal), "Preview output must not use innerHTML");
+    Check(page.Contains("row.Reason", StringComparison.Ordinal) && page.Contains("textContent", StringComparison.Ordinal),
+        "Preview reasons must be written as text");
+    return Task.CompletedTask;
+}
+));
 tests.Add(("Provider conflicts cannot combine records", async () =>
 {
     using var f = new Fixture(); var a = f.Movie("401", old); a.SetProviderId(MetadataProvider.Imdb, "tt0000401");
@@ -296,6 +380,8 @@ public sealed class Fixture : IDisposable
     public string LedgerPath => Path.Combine(Root, "first-added", "ledger.json");
     public PluginConfiguration Config { get; } = new() { Enabled = true };
     public CollectionFolder Folder { get; } = new() { Id = Guid.NewGuid() };
+    public CollectionFolder OtherFolder { get; } = new() { Id = Guid.NewGuid() };
+    private readonly Dictionary<Guid, Folder> _folders = new();
     public List<BaseItem> Items { get; } = new();
     public ILibraryManager Library { get; }
     public TestStore Store { get; }
@@ -309,9 +395,14 @@ public sealed class Fixture : IDisposable
         {
             switch (m.Name)
             {
-                case "GetItemList": return Items.Where(i => i is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode).ToList();
+                case "GetItemList":
+                    var query = (InternalItemsQuery)a![0]!;
+                    return Items.Where(i => i is MediaBrowser.Controller.Entities.Movies.Movie or MediaBrowser.Controller.Entities.TV.Episode)
+                        .Where(i => query.IsVirtualItem is not { } virtualItem || i.IsVirtualItem == virtualItem).ToList();
                 case "GetItemById": return Items.FirstOrDefault(i => i.Id == (Guid)a![0]!);
-                case "GetCollectionFolders": return new List<Folder> { Folder };
+                case "GetCollectionFolders":
+                    var item = (BaseItem)a![0]!;
+                    return new List<Folder> { _folders.TryGetValue(item.Id, out var folder) ? folder : Folder };
                 case "add_ItemAdded": Added += (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
                 case "remove_ItemAdded": Added -= (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
                 case "add_ItemUpdated": Updated += (EventHandler<ItemChangeEventArgs>)a![0]!; return null;
@@ -323,6 +414,7 @@ public sealed class Fixture : IDisposable
         Store = new(new LedgerStore(paths)); Service = new(Library, Store, () => Config);
     }
     public void Restart() => Service = new(Library, Store, () => Config);
+    public void MoveTo(BaseItem item, Folder folder) => _folders[item.Id] = folder;
     public TestMovie Movie(string? provider, DateTime date)
     {
         var item = new TestMovie { Id = Guid.NewGuid(), Name = "Example movie", Path = "/media/movie.mkv", DateCreated = date };

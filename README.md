@@ -18,13 +18,13 @@ https://raw.githubusercontent.com/idontwantfame/jellyfin-plugin-first-added/main
 2. Open Dashboard → Plugins → First Added. Leave preservation disabled initially.
 3. Select libraries and item types, then save settings.
 4. Initialize selected libraries. This records their **current Jellyfin dates** without changing media metadata.
-5. Enable preservation and save. Preview shows the current comparison; Preserve dates now runs a reconciliation immediately.
+5. Enable preservation and save. Preview shows the current comparison for the saved libraries and item types, including skipped items with their reason; Preserve dates now runs a reconciliation immediately.
 
 Library events handle subsequent imports and updates. An hourly scheduled task catches missed updates. Newly selected libraries or item types require initialization. Settings changes take effect after saving; action buttons use the saved selection.
 
 ## Matching and dates
 
-Movies use TMDb, TVDb or IMDb IDs. Episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined multi-episode files are skipped conservatively.
+Movies use TMDb, TVDb or IMDb IDs. Episodes use their own provider IDs and/or their series provider IDs plus season and episode numbers, including season zero specials. Matching works across changes to filenames, paths and Jellyfin item IDs. Conflicting provider IDs, reidentified items, virtual items, unidentified titles and combined multi-episode files are skipped conservatively. Preview reports skipped items in the saved library and item-type selection with the reason, such as a missing path, missing or invalid episode numbering, an invalid episode range, an unsupported combined range, missing provider identity or a conflicting identity. Virtual placeholders are excluded by the item query and are not enumerated.
 
 The ledger groups the same identity across selected libraries and versions. Initializing multiple existing versions records their earliest current date. Later initialization preserves existing recorded baselines. Records survive deletions, so reacquiring the same title still uses its recorded date. Different cuts sharing the same provider identity share a baseline.
 
