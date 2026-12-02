@@ -4,13 +4,11 @@
 
 Preserve the original date a movie or episode entered your library when a quality upgrade replaces its file. A genuinely new title keeps its current date. No Sonarr or Radarr connection or credentials are needed.
 
-Version **0.1.1.0**, targeting **Jellyfin 12 / .NET 10**. Built against Jellyfin 12.0.0 APIs and verified on Jellyfin 12.2.0. Automated tests cover replacement matching, manual edits, locks, durable journals, rollback and event delivery using actual Jellyfin assemblies with a simulated repository.
+This is a community fork of [First Added by idontwantfame](https://github.com/idontwantfame/jellyfin-plugin-first-added), combining upstream PRs [#1](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/1), [#2](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/2) and [#3](https://github.com/idontwantfame/jellyfin-plugin-first-added/pull/3). It retains the original plugin GUID and license.
 
-Download a ZIP from [Releases](https://github.com/idontwantfame/jellyfin-plugin-first-added/releases). To install through Jellyfin, add this plugin repository URL under Dashboard → Plugins → Repositories, then install First Added from the catalogue and restart:
+Fork candidate **0.1.1.1**, targeting **Jellyfin 12 / .NET 10**. Built against Jellyfin 12.0.0 APIs. Automated tests cover matching, ranges, Preview, manual edits, locks, durable journals, rollback and events. An isolated Jellyfin 12.4.0 test verified upgrading from 0.1.1.0 with the existing ledger and settings, distinct shared-IMDb episodes, exact combined ranges, repository writes and rollback.
 
-```text
-https://raw.githubusercontent.com/idontwantfame/jellyfin-plugin-first-added/main/manifest.json
-```
+Fork releases are available through [Releases](https://github.com/elmakus/jellyfin-plugin-first-added/releases) once published. The catalogue on main must not be used as a fork update source until it references a published, checksum-verified fork release. Back up the ledger and settings before replacing the installed plugin. Do not initialize again just to upgrade.
 
 ## Setup
 
@@ -56,7 +54,7 @@ Prerequisite: .NET 10 SDK. No additional testing framework is required.
 dotnet build Jellyfin.Plugin.FirstAdded.Tests -c Release --warnaserror
 dotnet run --project Jellyfin.Plugin.FirstAdded.Tests -c Release --no-build
 python3 -m unittest discover -s tests
-python3 scripts/package.py
+python3 scripts/package.py --repository elmakus/jellyfin-plugin-first-added
 ```
 
 The ZIP, SHA-256/MD5 checksums, release metadata and catalogue entry are written to `dist/`. Only the plugin DLL and license are included in the ZIP; debug symbols and machine-specific build outputs are excluded. Source paths are mapped to a neutral path when compiling. The build workflow runs safety tests and uploads the package as an artifact. Pushing a four-part version tag such as `v0.1.1.0` runs the release workflow, which repeats those checks and publishes the ZIP, checksums and catalogue metadata to GitHub Releases using the annotated tag as release notes.
