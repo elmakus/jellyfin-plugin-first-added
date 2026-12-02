@@ -90,7 +90,13 @@
                     var output = page.querySelector('#FirstAddedResults');
                     if (action === 'Preview') {
                         output.textContent = result.map(function (row) {
-                            return row.Action + ': ' + row.Name + ' | ' + row.CurrentDateUtc + ' → ' + (row.FirstAddedUtc || '(new title)');
+                            var line = row.Action + ': ' + row.Name;
+                            if (row.Action !== 'Skipped') {
+                                line += ' | ' + row.CurrentDateUtc;
+                                if (row.Action !== 'Identity conflict') line += ' → ' + (row.FirstAddedUtc || '(new title)');
+                            }
+                            if (row.Reason) line += ' | ' + row.Reason;
+                            return line;
                         }).join('\n') || 'No eligible items in the saved library selection.';
                     } else output.textContent = 'Recorded: ' + result.Recorded + '; restored: ' + result.Restored + '; skipped/unchanged: ' + result.Skipped + '.';
                     return status();

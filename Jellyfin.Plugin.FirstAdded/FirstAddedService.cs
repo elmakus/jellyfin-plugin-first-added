@@ -1,14 +1,18 @@
 using System.Collections.Concurrent;
+using System.Text.Json.Serialization;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.FirstAdded.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 
 namespace Jellyfin.Plugin.FirstAdded;
 
 public sealed record DatePreview(string ItemId, string Name, DateTime CurrentDateUtc,
-    DateTime? FirstAddedUtc, string Action);
+    DateTime? FirstAddedUtc, string Action,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
 public sealed record RunResult(int Recorded, int Restored, int Skipped);
 
 /// <summary>Serializes settings, ledger changes and repository writes through the plugin gate.</summary>
@@ -54,27 +58,31 @@ public sealed class FirstAddedService
     {
         IncludeItemTypes = new[] { BaseItemKind.Movie, BaseItemKind.Episode },
         Recursive = true,
+        // Virtual placeholders, such as missing episodes, are never eligible for preservation.
         IsVirtualItem = false,
     });
-    private List<string> Scopes(BaseItem item, ItemIdentity identity)
+    private List<string> Scopes(BaseItem item, string kind)
     {
         var config = _configuration();
-        if ((identity.Kind == "Movie" && !config.IncludeMovies)
-            || (identity.Kind == "Episode" && !config.IncludeEpisodes)) return new();
+        if ((kind == "Movie" && !config.IncludeMovies)
+            || (kind == "Episode" && !config.IncludeEpisodes)) return new();
         return _library.GetCollectionFolders(item).Select(f => f.Id.ToString("N"))
             .Where(id => config.LibraryIds.Contains(id, StringComparer.Ordinal))
-            .Select(id => id + ":" + identity.Kind).Distinct(StringComparer.Ordinal).ToList();
+            .Select(id => id + ":" + kind).Distinct(StringComparer.Ordinal).ToList();
     }
-    private (AddedRecord? Record, bool Conflict) Match(BaseItem item, ItemIdentity identity)
+    private List<string> Scopes(BaseItem item, ItemIdentity identity) => Scopes(item, identity.Kind);
+    private (AddedRecord? Record, bool Conflict, string? Reason) Match(BaseItem item, ItemIdentity identity)
     {
         _ = State;
         var matches = identity.Keys.Where(_index.ContainsKey).Select(k => _index[k]).DistinctBy(r => r.Id).ToList();
-        if (matches.Count > 1) return (null, true);
+        if (matches.Count > 1) return (null, true, "Multiple saved records match this identity");
         var record = matches.SingleOrDefault();
-        if (record is not null && !IdentityBuilder.Compatible(record.Keys, identity.Keys)) return (null, true);
+        if (record is not null && !IdentityBuilder.Compatible(record.Keys, identity.Keys))
+            return (null, true, "Provider IDs conflict with the saved record");
         if (State.Observations.TryGetValue(item.Id.ToString("N"), out var prior)
-            && (record is null || prior.RecordId != record.Id)) return (null, true);
-        return (record, false);
+            && (record is null || prior.RecordId != record.Id))
+            return (null, true, "Item identity changed since it was recorded");
+        return (record, false, null);
     }
     private void AddKeys(AddedRecord record, ItemIdentity identity)
     {
@@ -113,15 +121,23 @@ public sealed class FirstAddedService
         foreach (var item in Items())
         {
             ct.ThrowIfCancellationRequested();
-            var identity = IdentityBuilder.Build(item, _library);
-            if (identity is null || Scopes(item, identity).Count == 0) continue;
-            var (record, conflict) = Match(item, identity);
-            var initialized = Scopes(item, identity).Any(State.InitializedScopes.Contains);
+            var kind = item is Movie ? "Movie" : item is Episode ? "Episode" : null;
+            if (kind is null) continue;
+            var scopes = Scopes(item, kind);
+            if (scopes.Count == 0) continue;
+            var identity = IdentityBuilder.Build(item, _library, out var reason);
+            if (identity is null)
+            {
+                rows.Add(new(Id(item), item.Name, Date(item), null, "Skipped", reason));
+                continue;
+            }
+            var (record, conflict, conflictReason) = Match(item, identity);
+            var initialized = scopes.Any(State.InitializedScopes.Contains);
             var action = conflict ? "Identity conflict" : item.IsLocked ? "Locked" : !ValidDate(Date(item)) ? "Invalid date"
                 : !initialized ? "Initialize first" : !_configuration().Enabled ? "Disabled"
                 : State.Writes.TryGetValue(Id(item), out var write) && write.PendingRollback ? "Rollback pending"
                 : record is null ? "Record new title" : Date(item) == record.FirstAddedUtc ? "Keep" : "Restore";
-            rows.Add(new(Id(item), item.Name, Date(item), record?.FirstAddedUtc, action));
+            rows.Add(new(Id(item), item.Name, Date(item), record?.FirstAddedUtc, action, conflictReason));
         }
         return Task.FromResult(rows);
     }, ct);
@@ -136,7 +152,7 @@ public sealed class FirstAddedService
             ct.ThrowIfCancellationRequested();
             var identity = IdentityBuilder.Build(item, _library);
             if (identity is null || Scopes(item, identity).Count == 0 || !ValidDate(Date(item))) { skipped++; continue; }
-            var (record, conflict) = Match(item, identity);
+            var (record, conflict, _) = Match(item, identity);
             if (conflict) { skipped++; continue; }
             if (record is null) { record = Add(identity, Date(item)); created.Add(record.Id); recorded++; }
             else
@@ -180,7 +196,7 @@ public sealed class FirstAddedService
         if (capturedDate.HasValue && date != capturedDate.Value) return "Stale event";
         var identity = IdentityBuilder.Build(item, _library);
         if (identity is null || !Scopes(item, identity).Any(State.InitializedScopes.Contains) || !ValidDate(date)) return "Out of scope";
-        var (record, conflict) = Match(item, identity);
+        var (record, conflict, _) = Match(item, identity);
         if (conflict) return "Identity conflict";
         var id = Id(item);
         if (record is null)

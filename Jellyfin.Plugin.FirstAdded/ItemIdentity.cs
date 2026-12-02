@@ -11,20 +11,29 @@ public sealed record ItemIdentity(string Kind, List<string> Keys);
 
 public static class IdentityBuilder
 {
-    public static ItemIdentity? Build(BaseItem item, ILibraryManager library)
+    public static ItemIdentity? Build(BaseItem item, ILibraryManager library) => Build(item, library, out _);
+
+    public static ItemIdentity? Build(BaseItem item, ILibraryManager library, out string? reason)
     {
-        if (item.IsVirtualItem || string.IsNullOrWhiteSpace(item.Path)) return null;
+        reason = null;
+        if (item.IsVirtualItem) { reason = "Virtual item"; return null; }
+        if (string.IsNullOrWhiteSpace(item.Path)) { reason = "Missing file path"; return null; }
         var keys = new List<string>();
         if (item is Movie)
         {
             AddProviderKeys(keys, "movie", item);
+            if (keys.Count == 0) reason = "No valid provider identity";
             return keys.Count == 0 ? null : new("Movie", keys.Order(StringComparer.Ordinal).ToList());
         }
         if (item is not Episode episode) return null;
-        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0) return null;
+        if (episode.IndexNumber is not >= 0 || episode.ParentIndexNumber is not >= 0)
+        {
+            reason = "Missing or invalid episode numbering";
+            return null;
+        }
         var first = episode.IndexNumber.Value;
         var last = episode.IndexNumberEnd ?? first;
-        if (last < first) return null;
+        if (last < first) { reason = "Invalid episode range"; return null; }
         var combined = last > first;
         // A combined file's own provider IDs can describe only its first episode, so ranges
         // identify themselves by series, season and range instead of aliasing one episode.
@@ -39,6 +48,7 @@ public static class IdentityBuilder
             foreach (var key in seriesKeys)
                 keys.Add("episode:" + key + range);
         }
+        if (keys.Count == 0) reason = combined ? "Combined range requires a series provider identity" : "No valid provider identity";
         return keys.Count == 0 ? null : new("Episode", keys.Order(StringComparer.Ordinal).ToList());
     }
     private static void AddProviderKeys(List<string> keys, string kind, BaseItem item)
