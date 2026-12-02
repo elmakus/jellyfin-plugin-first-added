@@ -4,25 +4,17 @@
     "name": "First Added",
     "description": "Preserve original date-added timestamps across movie and episode file replacements.",
     "overview": "Preserve original date-added timestamps",
-    "owner": "idontwantfame",
+    "owner": "elmakus",
     "category": "Metadata",
-    "imageUrl": "https://raw.githubusercontent.com/idontwantfame/jellyfin-plugin-first-added/main/assets/logo.png",
+    "imageUrl": "https://raw.githubusercontent.com/elmakus/jellyfin-plugin-first-added/main/assets/logo.png",
     "versions": [
       {
-        "version": "0.1.1.0",
-        "changelog": "Add the First Added logo to the README and plugin catalogue, including catalogue images for forked repositories.",
+        "version": "0.1.1.1",
+        "changelog": "Preserve exact combined episode ranges, disambiguate shared episode IMDb IDs, and explain skipped items and conflicts in Preview.",
         "targetAbi": "12.0.0.0",
-        "timestamp": "2026-11-02T00:00:00Z",
-        "sourceUrl": "https://github.com/idontwantfame/jellyfin-plugin-first-added/releases/download/v0.1.1.0/first-added_0.1.1.0.zip",
-        "checksum": "0b228caeddfe18bf14e7b9c739642e52"
-      },
-      {
-        "version": "0.1.0.0",
-        "changelog": "Record and preserve first-added dates for movie and episode upgrades, with library selection, preview, manual-edit protection and recovery rollback.",
-        "targetAbi": "12.0.0.0",
-        "timestamp": "2026-10-15T00:00:00Z",
-        "sourceUrl": "https://github.com/idontwantfame/jellyfin-plugin-first-added/releases/download/v0.1.0.0/first-added_0.1.0.0.zip",
-        "checksum": "fbd06ba2c6916224a481ebd4f6ed3ad8"
+        "timestamp": "2026-12-02T00:00:00Z",
+        "sourceUrl": "https://github.com/elmakus/jellyfin-plugin-first-added/releases/download/v0.1.1.1/first-added_0.1.1.1.zip",
+        "checksum": "0c5f8b83718bc101df51595259c23a0e"
       }
     ]
   }
