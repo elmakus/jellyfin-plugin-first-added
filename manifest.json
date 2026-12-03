@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/elmakus/jellyfin-plugin-first-added/main/assets/logo.png",
     "versions": [
       {
+        "version": "0.1.1.3",
+        "changelog": "Seed new duplicate identities from the oldest eligible copy; optional scoped Arr whole-entry deletion notifications with a two-hour reacquisition grace.",
+        "targetAbi": "12.0.0.0",
+        "timestamp": "2026-12-03T00:00:00Z",
+        "sourceUrl": "https://github.com/elmakus/jellyfin-plugin-first-added/releases/download/v0.1.1.3/first-added_0.1.1.3.zip",
+        "checksum": "1b7fdb411994934d96a3d00602b999a3"
+      },
+      {
         "version": "0.1.1.2",
         "changelog": "Consume completed manual edit captures, fail closed when the primary ledger is missing, and show pending writes in Preview.",
         "targetAbi": "12.0.0.0",
