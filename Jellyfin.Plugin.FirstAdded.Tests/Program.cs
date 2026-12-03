@@ -1194,6 +1194,37 @@ tests.Add(("An earlier indexed copy blocks reacquisition before its event is pro
     Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && later.DateCreated == old && earlier.DateCreated == old,
         "Event ordering cannot reset the date when another copy returned during grace");
 }));
+tests.Add(("Failed saves do not consume deletion intent or commit a new acquisition", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29903", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    movie.DateCreated = recent; await f.Event(movie);
+    var original = File.ReadAllBytes(f.LedgerPath);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    var deletion = new ArrDeletion("MovieDelete", true, new(29903, folder, Id: 1));
+    f.Store.FailNextSave = true;
+    await Throws<IOException>(() => f.Service.RequestDeletionAsync(deletion, default));
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(original), "Failed request save must leave previous ledger unchanged");
+    Check(await f.Service.RequestDeletionAsync(deletion, default) == 1, "Same notification is retryable after failed save");
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is not null, "Confirmed absence survives retry");
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    movie.DateCreated = f.Clock.GetUtcNow().UtcDateTime; f.Items.Add(movie);
+    var acquired = movie.DateCreated;
+    var before = File.ReadAllBytes(f.LedgerPath);
+    f.Store.FailNextSave = true;
+    await Throws<IOException>(() => f.Event(movie));
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(before) && movie.DateCreated == acquired && movie.Writes == 1,
+        "Failed new acquisition save neither alters metadata nor loses pending absence or old journal");
+    f.Restart();
+    await f.Event(movie);
+    var state = f.Store.Load();
+    Check(state.Records.Single().Value.FirstAddedUtc == acquired && state.Records.Single().Value.Deletion is null
+        && state.Writes.Single().Value.ManualOverride && movie.Writes == 1,
+        "Retry after restart commits the new date and retires the previous journal");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
