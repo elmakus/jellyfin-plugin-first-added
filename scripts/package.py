@@ -45,8 +45,8 @@ metadata = {
     "owner": repository.split("/")[0],
     "targetAbi": "12.0.0.0",
     "version": version,
-    "changelog": "Consume completed manual edit captures, fail closed when the primary ledger is missing, and show pending writes in Preview.",
-    "timestamp": "2026-12-02T00:00:00Z",
+    "changelog": "Seed new duplicate identities from the oldest eligible copy; optional scoped Arr whole-entry deletion notifications with a two-hour reacquisition grace.",
+    "timestamp": "2026-12-03T00:00:00Z",
 }
 (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 entry = {key: metadata[key] for key in ("version", "changelog", "targetAbi", "timestamp")}

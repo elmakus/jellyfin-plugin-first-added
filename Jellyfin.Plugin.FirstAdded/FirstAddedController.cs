@@ -17,8 +17,6 @@ public sealed class FirstAddedController : ControllerBase
     public Task<RunResult> Initialize(CancellationToken ct) => _service.InitializeAsync(ct);
     [HttpPost("Reconcile")]
     public Task<RunResult> Reconcile(CancellationToken ct) => _service.ReconcileAsync(ct);
-    [HttpPost("ArrDelete")]
-    public Task<int> ArrDelete(ArrDeletion request, CancellationToken ct) => _service.RequestDeletionAsync(request, ct);
     [HttpPost("Rollback")]
     public Task<RunResult> Rollback(CancellationToken ct) => _service.RollbackAsync(ct);
 }

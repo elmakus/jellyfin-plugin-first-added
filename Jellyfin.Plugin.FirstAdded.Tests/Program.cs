@@ -1,4 +1,7 @@
 using System.Reflection;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using System.Text;
 using System.Text.Json;
 using Jellyfin.Plugin.FirstAdded;
@@ -447,7 +450,11 @@ tests.Add(("Hosted events route changes and unsubscribe at shutdown", async () =
 tests.Add(("Admin API and release DLL privacy", () =>
 {
     var attribute = typeof(FirstAddedController).GetCustomAttribute<AuthorizeAttribute>();
-    Check(attribute?.Policy == "RequiresElevation", "Every API endpoint must require administrator elevation");
+    Check(attribute?.Policy == "RequiresElevation"
+        && typeof(FirstAddedController).GetMethods().All(m => m.GetCustomAttribute<AllowAnonymousAttribute>() is null),
+        "Administrative endpoints must require administrator elevation");
+    Check(typeof(ArrDeletionController).GetMethod("Notify")!.GetCustomAttribute<AllowAnonymousAttribute>() is not null,
+        "Only the dedicated callback uses scoped authentication");
     var dll = File.ReadAllBytes(typeof(Plugin).Assembly.Location);
     var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     Check(!Encoding.UTF8.GetString(dll).Contains(home, StringComparison.OrdinalIgnoreCase)
@@ -1304,6 +1311,38 @@ tests.Add(("A first absence observation after request expiry is not proof of tim
     var returned = f.Movie("29907", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
     await f.Event(returned);
     Check(returned.DateCreated == old, "Late unverified removal conservatively preserves dates");
+}));
+tests.Add(("Scoped webhook credential is disabled by default, checked before ledger writes, and revocable", async () =>
+{
+    using var f = new Fixture();
+    var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+    var auth = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("first-added:" + token));
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var movie = f.Movie("29908", old); movie.Path = Path.Combine(folder, "movie.mkv");
+    File.WriteAllText(movie.Path, "test");
+    await f.Service.InitializeAsync(default);
+    var request = new ArrDeletion("MovieDelete", true, new(29908, folder, Id: 1));
+    var before = File.ReadAllBytes(f.LedgerPath);
+    var controller = new ArrDeletionController(f.Service) { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
+    controller.Request.Headers.Authorization = auth;
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Default configuration rejects callback");
+    f.Config.ArrWebhookTokenHash = hash;
+    foreach (var invalid in new[] { "", "Basic invalid", "Bearer " + token,
+        "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:" + token)),
+        "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("first-added:" + new string('0', 64))) })
+    {
+        controller.Request.Headers.Authorization = invalid;
+        Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Invalid credential rejected");
+    }
+    controller.Request.Headers.Authorization = new Microsoft.Extensions.Primitives.StringValues(new[] {auth, auth});
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Duplicate authorization header rejected");
+    Check(File.ReadAllBytes(f.LedgerPath).SequenceEqual(before), "Unauthorized callbacks cannot mutate ledger");
+    controller.Request.Headers.Authorization = auth;
+    Check((await controller.Notify(new("Test", false), default)).Result is OkObjectResult { Value: 0 }, "Native Test is a no-op");
+    Check((await controller.Notify(request, default)).Result is OkObjectResult { Value: 1 }, "Scoped token authorizes only notification");
+    f.Config.ArrWebhookTokenHash = "";
+    Check((await controller.Notify(request, default)).Result is UnauthorizedResult, "Clearing hash revokes credential");
 }));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");

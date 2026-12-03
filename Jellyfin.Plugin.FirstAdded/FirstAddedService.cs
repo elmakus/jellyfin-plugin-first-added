@@ -216,7 +216,14 @@ public sealed class FirstAddedService
         }
         return present;
     }
-    public Task<int> RequestDeletionAsync(ArrDeletion request, CancellationToken ct) => Exclusive(() =>
+    public Task<int> RequestDeletionAsync(ArrDeletion request, CancellationToken ct) =>
+        Exclusive(() => RequestDeletionCoreAsync(request, ct), ct);
+
+    public Task<int?> RequestAuthenticatedDeletionAsync(string? authorization, ArrDeletion request, CancellationToken ct) =>
+        Exclusive<int?>(async () => WebhookCredential.Matches(authorization, _configuration().ArrWebhookTokenHash)
+            ? await RequestDeletionCoreAsync(request, ct).ConfigureAwait(false) : null, ct);
+
+    private Task<int> RequestDeletionCoreAsync(ArrDeletion request, CancellationToken ct)
     {
         if (!_configuration().Enabled || !request.DeletedFiles) return Task.FromResult(0);
         var movie = string.Equals(request.EventType, "MovieDelete", StringComparison.OrdinalIgnoreCase)
@@ -271,7 +278,7 @@ public sealed class FirstAddedService
         if (count > 0) _store.Save(State);
         ConfirmDeletions(items, ct);
         return Task.FromResult(count);
-    }, ct);
+    }
 
     private void ConfirmDeletions(IReadOnlyList<BaseItem> items, CancellationToken ct)
     {
