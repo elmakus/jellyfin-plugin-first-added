@@ -1225,6 +1225,86 @@ tests.Add(("Failed saves do not consume deletion intent or commit a new acquisit
         && state.Writes.Single().Value.ManualOverride && movie.Writes == 1,
         "Retry after restart commits the new date and retires the previous journal");
 }));
+tests.Add(("An ambiguous late disappearance cannot reuse an expired whole-entry deletion", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29904", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    var request = new ArrDeletion("MovieDelete", true, new(29904, folder, Id: 7));
+    Check(await f.Service.RequestDeletionAsync(request, default) == 1, "Initial whole-entry deletion is recorded");
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    // No reliable confirmation occurred during the request window. The directory could
+    // have survived a failed deletion and subsequently disappeared for an unrelated reason.
+    await f.Service.ReconcileAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Unconfirmed stale intent expires");
+    Check(await f.Service.RequestDeletionAsync(request, default) == 0, "A deleted Arr database entry cannot be treated as a fresh request");
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29904", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Unverified late disappearance preserves history");
+}));
+tests.Add(("A confirmed absence does not reset dates while another protected root is unavailable", async () =>
+{
+    using var f = new Fixture();
+    var secondRoot = Directory.CreateDirectory(Path.Combine(f.Root, "second-library")).FullName;
+    Directory.CreateDirectory(Path.Combine(secondRoot, "sentinel"));
+    f.LibraryRoots.Add(secondRoot);
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29905", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29905, folder, Id: 1)), default);
+    Check(f.Store.Load().Records.Single().Value.Deletion?.AbsentSinceUtc is not null, "Absence confirmed with all roots healthy");
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    Directory.Move(secondRoot, secondRoot + "-offline");
+    Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29905", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old && f.Store.Load().Records.Single().Value.Deletion is null,
+        "A return during uncertain storage conservatively preserves history and consumes the marker");
+    Directory.Move(secondRoot + "-offline", secondRoot);
+    await f.Service.ReconcileAsync(default);
+    Check(returned.DateCreated == old, "Recovery does not retroactively reset dates");
+}));
+tests.Add(("Secondary-only metadata does not imply a matching whole-entry Arr identity", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie(null, old); movie.Path = path;
+    movie.SetProviderId(MetadataProvider.Imdb, "tt0123456");
+    await f.Service.InitializeAsync(default);
+    Check(await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29906, folder, "tt0123456", 1)), default) == 0,
+        "Optional Arr reset requires the primary provider ID; normal preservation supports IMDb alone");
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie(null, f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    returned.SetProviderId(MetadataProvider.Imdb, "tt0123456");
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Secondary-only records preserve dates without an unambiguous primary Arr match");
+}));
+tests.Add(("A first absence observation after request expiry is not proof of timely deletion", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29907", old); movie.Path = path; await f.Service.InitializeAsync(default);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29907, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.ConfirmRemovalAsync(default);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null,
+        "An expired request must not confirm a later ambiguous disappearance");
+    f.Clock.Advance(TimeSpan.FromHours(3)); Directory.CreateDirectory(folder); File.WriteAllText(path, "new");
+    var returned = f.Movie("29907", f.Clock.GetUtcNow().UtcDateTime); returned.Path = path;
+    await f.Event(returned);
+    Check(returned.DateCreated == old, "Late unverified removal conservatively preserves dates");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
@@ -1254,9 +1334,11 @@ public sealed class Fixture : IDisposable
     public EventHandler<ItemChangeEventArgs>? Removed;
     public string MediaRoot => Path.Combine(Root, "media");
     public TestClock Clock { get; } = new();
+    public List<string> LibraryRoots { get; } = new();
     public Fixture()
     {
         Directory.CreateDirectory(Path.Combine(MediaRoot, "other-title"));
+        LibraryRoots.Add(MediaRoot);
         Config.LibraryIds.Add(Folder.Id.ToString("N"));
         Library = Stub<ILibraryManager>.Create((m, a) =>
         {
@@ -1268,7 +1350,7 @@ public sealed class Fixture : IDisposable
                         .Where(i => query.IsVirtualItem is not { } virtualItem || i.IsVirtualItem == virtualItem).ToList();
                 case "GetItemById": return Items.FirstOrDefault(i => i.Id == (Guid)a![0]!);
                 case "GetVirtualFolders": return new List<VirtualFolderInfo> {
-                    new() { ItemId = Folder.Id.ToString("N"), Locations = new[] { MediaRoot } }
+                    new() { ItemId = Folder.Id.ToString("N"), Locations = LibraryRoots.ToArray() }
                 };
                 case "GetCollectionFolders":
                     var item = (BaseItem)a![0]!;
