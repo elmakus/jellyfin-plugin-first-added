@@ -320,7 +320,10 @@ public sealed class FirstAddedService
         record.Deletion?.AbsentSinceUtc is { } absent && Now - absent >= Grace
         && date - absent >= Grace && date <= Now && File.Exists(item.Path)
         && !HasPendingWrite(record) && DeletionScope() is { } scope
-        && scope.Scope == record.Deletion.Scope && RootsAvailable(scope.Roots);
+        && scope.Scope == record.Deletion.Scope && RootsAvailable(scope.Roots)
+        // A copy can be indexed before its event is processed. An earlier return ends the absence.
+        && PresentCopies(Items()).GetValueOrDefault(record.Id)?.All(copy =>
+            !copy.IsLocked && File.Exists(copy.Path) && Date(copy) - absent >= Grace && Date(copy) <= Now) != false;
 
     public Task<object> StatusAsync(CancellationToken ct) => Exclusive<object>(() => Task.FromResult<object>(new
     {
@@ -423,7 +426,20 @@ public sealed class FirstAddedService
 
     private async Task<string> Process(BaseItem item, ItemUpdateType reason, DateTime? capturedDate, CancellationToken ct)
     {
-        if (!_configuration().Enabled || item.IsLocked) return "Disabled or locked";
+        if (!_configuration().Enabled) return "Disabled or locked";
+        if (item.IsLocked)
+        {
+            // A locked returning file ends confirmed absence without changing its metadata.
+            if (IdentityBuilder.Build(item, _library) is { } lockedIdentity
+                && Scopes(item, lockedIdentity).Any(State.InitializedScopes.Contains)
+                && Match(item, lockedIdentity) is { Conflict: false, Record: { Deletion.AbsentSinceUtc: not null } lockedRecord }
+                && File.Exists(item.Path))
+            {
+                lockedRecord.Deletion = null;
+                _store.Save(State);
+            }
+            return "Disabled or locked";
+        }
         var date = Date(item);
         if (_edits.TryGetValue(item.Id, out var edited) && edited.Date == date) reason |= ItemUpdateType.MetadataEdit;
         string Complete(string result)

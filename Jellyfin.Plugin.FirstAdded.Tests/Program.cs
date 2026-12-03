@@ -1151,6 +1151,49 @@ tests.Add(("Reacquisition cannot supersede a pending repository journal", async 
         "Never reset a record with pending journal recovery");
     Check(f.Store.Load().Writes.Single().Value.PendingWrite, "Pending write survives deletion signal");
 }));
+tests.Add(("A locked copy returning during grace cancels the new acquisition", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29901", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29901, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromMinutes(30)); Directory.CreateDirectory(folder); File.WriteAllText(path, "returned");
+    var locked = f.Movie("29901", f.Clock.GetUtcNow().UtcDateTime); locked.Path = path; locked.IsLocked = true;
+    await f.Event(locked);
+    Check(f.Store.Load().Records.Single().Value.Deletion is null, "Locked return cancels the marker durably");
+    f.Items.Remove(locked); Directory.Delete(folder, true);
+    f.Restart();
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    var newerFolder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "uhd")).FullName;
+    var newer = f.Movie("29901", f.Clock.GetUtcNow().UtcDateTime); newer.Path = Path.Combine(newerFolder, "movie.mkv"); File.WriteAllText(newer.Path, "newer");
+    await f.Event(newer);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && newer.DateCreated == old && locked.Writes == 0,
+        "An early locked returning copy must prevent a later baseline reset");
+}));
+tests.Add(("An earlier indexed copy blocks reacquisition before its event is processed", async () =>
+{
+    using var f = new Fixture();
+    var folder = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "movie")).FullName;
+    var path = Path.Combine(folder, "movie.mkv"); File.WriteAllText(path, "test");
+    var movie = f.Movie("29902", old); movie.Path = path;
+    await f.Service.InitializeAsync(default);
+    f.Items.Remove(movie); Directory.Delete(folder, true);
+    await f.Service.RequestDeletionAsync(new("MovieDelete", true, new(29902, folder, Id: 1)), default);
+    f.Clock.Advance(TimeSpan.FromMinutes(30)); Directory.CreateDirectory(folder); File.WriteAllText(path, "returned");
+    var earlier = f.Movie("29902", f.Clock.GetUtcNow().UtcDateTime); earlier.Path = path;
+    f.Clock.Advance(TimeSpan.FromHours(3));
+    var later = f.Movie("29902", f.Clock.GetUtcNow().UtcDateTime);
+    var uhd = Directory.CreateDirectory(Path.Combine(f.MediaRoot, "uhd")).FullName;
+    later.Path = Path.Combine(uhd, "movie.mkv"); File.WriteAllText(later.Path, "newer");
+    var preview = (await f.Service.PreviewAsync(default)).Single(r => r.ItemId == later.Id.ToString("N"));
+    Check(preview.Action == "Restore", "Preview must not propose a reset when an earlier copy exists");
+    await f.Event(later); await f.Event(earlier);
+    Check(f.Store.Load().Records.Single().Value.FirstAddedUtc == old && later.DateCreated == old && earlier.DateCreated == old,
+        "Event ordering cannot reset the date when another copy returned during grace");
+}));
 foreach (var (name, test) in tests) { await test(); Console.WriteLine("PASS " + name); }
 Console.WriteLine($"Passed {tests.Count} scenarios, {checks} assertions.");
 
